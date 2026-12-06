@@ -1,5 +1,7 @@
 # Sentry approval backlog
 
+This backlog records the earlier review draft. See [the current implementation](../README.md) for the handwritten plan's API-first scope and diagnostics schedules.
+
 The draft design is in [DESIGN.md](DESIGN.md). All items are proposed. The default release is a workstation-tested collector, browser dashboard, and two rehearsed bench faults. Build and test in `D:\Sentry`. Deploy each approved candidate over Wi-Fi SSH while the operator handles the physical bench work.
 
 ## Decisions for approval

@@ -1,5 +1,7 @@
 # Sentry design draft
 
+This is the earlier review draft. See [the current implementation](../README.md) for the handwritten plan's API-first scope and diagnostics schedules.
+
 Approval pending. The first release monitors the Pi 5’s Ethernet bench LAN, records the evidence behind sustained failures, and shows what happened in a browser. The two required demo faults are a cable pull and a disposable HTTP service stop. Sentry supports the Pi’s current Debian 12 image and Python 3.11 using the standard library and local SQLite. The existing graphical desktop and Wi-Fi SSH are the troubleshooting paths.
 
 ## Bench and operating modes

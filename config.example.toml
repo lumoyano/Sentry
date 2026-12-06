@@ -1,0 +1,44 @@
+# Replace the documentation addresses with your bench targets.
+database = ".state/sentry.sqlite3"
+interface = "eth0"
+interval_s = 5
+probe_timeout_s = 1
+latency_threshold_ms = 250
+failure_confirmations = 2
+recovery_confirmations = 2
+raw_retention_days = 7
+hourly_interval_s = 3600
+hourly_speed = false
+baseline_hour = 3 # Pi local time. Runs during this hour only.
+
+[[endpoints]]
+name = "gateway"
+role = "gateway"
+ping = "192.0.2.1"
+
+# Add an uplink target only when it is reachable across the router's WAN boundary.
+# [[endpoints]]
+# name = "uplink"
+# role = "uplink"
+# url = "http://198.51.100.20:8081/health.txt"
+
+[[endpoints]]
+name = "service_1"
+role = "service"
+url = "http://192.0.2.20:8081/health.txt"
+expected_body = "ok"
+
+[[endpoints]]
+name = "service_2"
+role = "service"
+url = "http://192.0.2.20:8082/health.txt"
+expected_body = "ok"
+
+# Enable after putting a 2 MiB or larger file on an independent bench HTTP process.
+# [speed]
+# url = "http://192.0.2.20:8082/speed.bin"
+# bytes = 2097152
+# timeout_s = 8
+# min_mbps = 10
+# cooldown_s = 60
+# confirmations = 2
