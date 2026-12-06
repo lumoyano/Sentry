@@ -34,6 +34,8 @@ Pick Wi-Fi or Ethernet from **Connection profile** at the top. Select a row and 
 
 After saving a target or sampling change, click **Restart changed collectors** to apply it. A shared target affects every profile that uses that inventory. Removing a target preserves incident evidence and closes any open incident for that target as a configuration change.
 
+Open **Operations → Diagnostics and baselines → Regular checks** to see recent checks for the selected profile, including link, host, and application results. Each row shows when the check ran, its outcome, latency, HTTP status when available, and any failure or skip reason. Use **F5** to fetch the latest results. Targets on separate schedules appear in the rounds when their checks are due.
+
 ## 3. Publish dashboard data
 
 1. Open **Configuration → Dashboard data → Properties…** and check **Enable dashboard listener**.

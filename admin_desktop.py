@@ -295,7 +295,7 @@ class Desktop:
         connections = client.request('/v1/connections')['profiles']
         workspace = client.admin('workspace') if client.token else None
         key = profile if profile in connections else next(iter(connections), '')
-        paths = {'Target paths': ('paths',), 'Diagnostics and baselines': ('diagnostics', 'baseline-status', 'speed'),
+        paths = {'Target paths': ('paths',), 'Diagnostics and baselines': ('samples', 'diagnostics', 'baseline-status', 'speed'),
                  'Incidents': ('incidents',), 'Collection gaps': ('gaps',)}
         data = {name: client.request(f'/v1/{name}?' + urlencode({'profile': key}))
                 for name in paths.get(page, ())}
@@ -510,9 +510,14 @@ class Desktop:
     def diagnostics(self, _connections, profile, data):
         book = ttk.Notebook(self.content)
         book.grid(sticky='nsew')
+        samples = data['samples']['samples']
+        regular = [(sample['observed_at'], name, reading['result'], reading.get('latency_ms'),
+                    reading.get('http_status'), (reading.get('reason') or '').replace('_', ' '))
+                   for sample in samples for name, reading in sample['checks'].items()]
         periodic, baseline, speed = data['diagnostics'], data['baseline-status'], data['speed']
         for name, headers, rows in (
-            ('Recent checks', ('Started (UTC)', 'Kind', 'Completed (UTC)', 'Applications'),
+            ('Regular checks', ('Observed (UTC)', 'Check', 'Result', 'Latency (ms)', 'HTTP status', 'Reason'), regular),
+            ('Diagnostic runs', ('Started (UTC)', 'Kind', 'Completed (UTC)', 'Applications'),
              [(entry['started_at'], entry['kind'], entry['completed_at'], ', '.join(
                  f"{key}: {item['result']}" for key, item in (entry.get('measurements') or {}).get('program_checks', {}).items()))
               for entry in periodic['diagnostics']]),
@@ -527,6 +532,9 @@ class Desktop:
             tab = ttk.Frame(book)
             book.add(tab, text=name)
             self.table(headers, rows, parent=tab)
+            if name == 'Regular checks':
+                summary = f'{len(samples)} recent collection rounds' if samples else 'No regular rounds recorded for this profile yet.'
+                ttk.Label(tab, text=summary).pack(anchor='w', padx=4, pady=4)
             if name == 'Baselines' and baseline['queued']:
                 ttk.Label(tab, text='A baseline is queued.').pack(anchor='w', padx=4)
             if name == 'Speed tests' and speed['enabled']:
