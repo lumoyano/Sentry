@@ -1,4 +1,5 @@
 import json
+import socket
 import tempfile
 import threading
 import unittest
@@ -7,6 +8,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 import admin_console
+from admin_client import Client
 import baselines
 import config
 import monitor
@@ -38,7 +40,10 @@ class AdminConsoleTest(unittest.TestCase):
         self.addCleanup(worker.join)
         self.addCleanup(server.shutdown)
         self.origin = f'http://127.0.0.1:{server.server_port}'
+        self.port = server.server_port
         self.opener = build_opener(ProxyHandler({}))
+        self.console.start_dashboard(Quiet)
+        self.addCleanup(self.console.dashboard.close)
 
     def request(self, path, body=None, *, auth=True, origin=None, headers=None):
         request_headers = dict(headers or {})
@@ -60,15 +65,14 @@ class AdminConsoleTest(unittest.TestCase):
             return response.code, payload, response.headers
 
     def test_console_requires_local_origin_and_token_for_actions(self):
-        code, page, headers = self.request('/admin/', auth=False)
-        self.assertEqual(code, 200)
-        self.assertIn(b'Sentry', page)
-        self.assertIn("frame-ancestors 'none'", headers['Content-Security-Policy'])
+        self.assertEqual(self.request('/admin/', auth=False)[0], 404)
         self.assertEqual(self.request('/admin/api/workspace', auth=False)[0], 401)
         self.assertEqual(self.request('/admin/', headers={'Host': 'evil.invalid:8766'})[0], 403)
         action = {'profile': 'wlan0', 'action': 'baseline', 'minutes': 15}
         self.assertEqual(self.request('/admin/api/action', action, origin='http://evil.invalid')[0], 403)
-        self.assertEqual(self.request('/admin/api/action', action)[0], 200)
+        client = Client(self.port, self.console.token)
+        self.assertEqual(len(client.admin('workspace')['profiles']), 2)
+        self.assertIn('queued', client.admin('action', action)['message'])
         self.assertIsNotNone(baselines.queued(config.load(self.wifi)))
         self.assertEqual(self.request('/v1/status', action)[0], 404)
 
@@ -99,6 +103,71 @@ class AdminConsoleTest(unittest.TestCase):
         self.assertEqual(self.request('/admin/api/save', {'document': 'inventory-1', 'revision': inventory['revision'],
                          'operation': 'remove-target', 'original_name': 'test_host'})[0], 400)
         self.assertEqual(self.inventory.read_text(), inventory['text'])
+
+    def test_dashboard_has_independent_read_only_permissions_and_exact_origin(self):
+        client = Client(self.port, self.console.token)
+        initial = client.admin('dashboard')
+        self.assertFalse(initial['listening'])
+        with socket.socket() as candidate:
+            candidate.bind(('127.0.0.1', 0))
+            port = candidate.getsockname()[1]
+        origin = 'https://dashboard.example'
+        payload = {'revision': initial['revision'], 'enabled': True, 'address': '127.0.0.1', 'port': port, 'origin': origin}
+        current = client.admin('dashboard', payload)
+        self.assertTrue(current['listening'])
+        self.assertEqual(self.request('/admin/api/dashboard', payload)[0], 409)
+        self.assertNotEqual(current['token'], self.console.token)
+
+        def fetch(path, *, token=None, method='GET', custom=None):
+            headers = dict(custom or {})
+            if token:
+                headers['Authorization'] = 'Bearer ' + token
+            req = Request(f'http://127.0.0.1:{port}{path}', headers=headers, method=method)
+            try:
+                response = self.opener.open(req, timeout=3)
+            except HTTPError as exc:
+                response = exc
+            with response:
+                return response.status, response.headers, response.read()
+
+        self.assertEqual(fetch('/v1/connections')[0], 401)
+        self.assertEqual(fetch('/v1/connections', token=self.console.token)[0], 401)
+        self.assertEqual(fetch('/admin/api/workspace', token=current['token'])[0], 404)
+        self.assertEqual(fetch('/v1/connections', token=current['token'], method='POST')[0], 405)
+        self.assertEqual(fetch('/v1/connections', token=current['token'], custom={'Origin': 'https://other.example'})[0], 403)
+        valid = fetch('/v1/connections', token=current['token'], custom={'Origin': origin})
+        self.assertEqual(valid[0], 200)
+        self.assertEqual(valid[1]['Access-Control-Allow-Origin'], origin)
+        self.assertEqual(len(json.loads(valid[2])['profiles']), 2)
+        preflight = fetch('/v1/summary', method='OPTIONS', custom={'Origin': origin,
+                          'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'authorization'})
+        self.assertEqual(preflight[0], 204)
+        self.assertEqual(preflight[1]['Access-Control-Allow-Origin'], origin)
+        rotated = client.admin('dashboard', {**payload, 'revision': current['revision'], 'rotate_token': True})
+        self.assertEqual(fetch('/v1/connections', token=current['token'])[0], 401)
+        self.assertEqual(fetch('/v1/connections', token=rotated['token'])[0], 200)
+        self.assertEqual(json.loads((self.root / 'dashboard-feed.json').read_text())['token'], rotated['token'])
+        previous = self.console.dashboard
+        previous.close()
+        self.console.start_dashboard(previous.api_handler)
+        self.addCleanup(self.console.dashboard.close)
+        self.assertEqual(client.admin('dashboard'), rotated)
+        self.assertEqual(fetch('/v1/connections', token=rotated['token'])[0], 200)
+
+    def test_busy_dashboard_address_keeps_previous_listener_and_config(self):
+        client = Client(self.port, self.console.token)
+        with socket.socket() as candidate:
+            candidate.bind(('127.0.0.1', 0))
+            port = candidate.getsockname()[1]
+        initial = client.admin('dashboard')
+        data = {'revision': initial['revision'], 'enabled': True, 'address': '127.0.0.1', 'port': port, 'origin': ''}
+        active = client.admin('dashboard', data)
+        result = self.request('/admin/api/dashboard', {**data, 'revision': active['revision'], 'port': self.port})
+        self.assertEqual(result[0], 400)
+        self.assertEqual(client.admin('dashboard'), active)
+        with self.opener.open(Request(active['url'] + 'connections', headers={'Authorization': 'Bearer ' + active['token']})) as response:
+            self.assertEqual(response.status, 200)
+        self.assertFalse(client.admin('dashboard', {**data, 'revision': active['revision'], 'enabled': False})['listening'])
 
 
 if __name__ == '__main__':

@@ -598,7 +598,7 @@ def main():
     serve = subcommands.add_parser('serve')
     serve.add_argument('--port', type=int, default=8765)
     serve.add_argument('--include', type=Path, action='append', default=[], help='also expose this connection config')
-    serve.add_argument('--admin', action='store_true', help='enable the authenticated local admin console')
+    serve.add_argument('--admin', action='store_true', help='enable the authenticated desktop administration API')
     options = parser.parse_args()
     try:
         if options.command in ('network-check', 'trace-path'):
@@ -633,9 +633,16 @@ def main():
         else:
             included = [config.load(path) for path in options.include]
             console = admin_console.Console([options.config, *options.include], queue_speed) if options.admin else None
-            with ThreadingHTTPServer(('127.0.0.1', options.port), api_handler(settings, included, console)) as server:
-                print(f'API listening at http://127.0.0.1:{server.server_port}/v1/status', flush=True)
-                server.serve_forever()
+            handler = api_handler(settings, included, console)
+            with ThreadingHTTPServer(('127.0.0.1', options.port), handler) as server:
+                if console:
+                    console.start_dashboard(handler)
+                try:
+                    print(f'API listening at http://127.0.0.1:{server.server_port}/v1/status', flush=True)
+                    server.serve_forever()
+                finally:
+                    if console:
+                        console.dashboard.close()
     except KeyboardInterrupt:
         return
     except (ValueError, OSError, sqlite3.Error) as exc:

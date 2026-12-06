@@ -1,0 +1,659 @@
+"""Native administration for Sentry over a local SSH tunnel."""
+
+import argparse
+import http.client
+import queue
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, font, messagebox, simpledialog, ttk
+from urllib.parse import urlencode
+
+from admin_client import Client
+
+
+PAGES = {
+    'Monitoring': ('Connections', 'Target paths', 'Monitored targets', 'Sampling and thresholds'),
+    'Operations': ('Diagnostics and baselines', 'Incidents', 'Collection gaps', 'Collector services'),
+    'Configuration': ('Configuration files', 'Dashboard data'),
+}
+
+COLLECTION = (
+    ('Collector interval (s)', 'interval_s', 5), ('Probe timeout (s)', 'probe_timeout_s', 1.0),
+    ('Latency trigger (ms)', 'latency_threshold_ms', 250.0), ('Retention (days)', 'raw_retention_days', 7),
+    ('Failures to open an incident', 'failure_confirmations', 2), ('Passes to close an incident', 'recovery_confirmations', 2),
+    ('Hourly check interval (s)', 'hourly_interval_s', 3600), ('Baseline start hour', 'baseline_hour', 3),
+    ('Baseline window (minutes)', 'baseline_window_min', 30), ('Baseline minimum coverage', 'baseline_min_coverage', .8),
+)
+SPEED = (
+    ('Payload bytes', 'bytes', 2097152), ('Deadline (s)', 'timeout_s', 8.0),
+    ('Low speed (Mbps)', 'min_mbps', 10.0), ('Cooldown (s)', 'cooldown_s', 300),
+    ('Maximum attempts per day', 'max_tests_per_day', 12), ('Low-speed confirmations', 'confirmations', 2),
+)
+
+
+def _shown(value):
+    return '—' if value is None or value == '' else str(value)
+
+
+class Editor:
+    def __init__(self, app, title):
+        self.window = tk.Toplevel(app.root)
+        self.window.title(title)
+        self.window.transient(app.root)
+        self.window.minsize(420, 160)
+        self.window.columnconfigure(0, weight=1)
+        self.window.rowconfigure(0, weight=1)
+        self.body = ttk.Frame(self.window, padding=12)
+        self.body.grid(sticky='nsew')
+        self.body.columnconfigure(1, weight=1)
+        self.buttons = ttk.Frame(self.window, padding=(12, 0, 12, 10))
+        self.buttons.grid(sticky='ew')
+        self.values = {}
+        self.focus = None
+        self.error = tk.StringVar()
+        ttk.Label(self.window, textvariable=self.error, wraplength=405).grid(sticky='ew', padx=12)
+        self.window.bind('<Escape>', lambda _event: self.window.destroy())
+        self.window.grab_set()
+
+    def field(self, parent, label, name, value=None, *, choices=None, readonly=False):
+        row = parent.grid_size()[1]
+        ttk.Label(parent, text=label).grid(column=0, row=row, sticky='w', pady=3, padx=(0, 12))
+        if isinstance(value, bool):
+            var = tk.BooleanVar(self.window, value)
+            control = ttk.Checkbutton(parent, variable=var, takefocus=True)
+            sticky = 'w'
+        else:
+            var = tk.StringVar(self.window, '' if value is None else str(value))
+            control = (ttk.Combobox(parent, textvariable=var, values=choices, state='readonly') if choices else
+                       ttk.Entry(parent, textvariable=var, state='readonly' if readonly else 'normal'))
+            sticky = 'ew'
+        control.grid(column=1, row=row, sticky=sticky, pady=3)
+        self.focus = self.focus or control
+        self.values[name] = var
+        return control
+
+    def get(self):
+        return {key: var.get() for key, var in self.values.items()}
+
+    def finish(self, label, action):
+        ttk.Button(self.buttons, text='Cancel', command=self.window.destroy).pack(side='right')
+        button = ttk.Button(self.buttons, text=label, command=action)
+        button.pack(side='right', padx=6)
+        if self.focus:
+            self.focus.focus_set()
+        return button
+
+
+class Desktop:
+    def __init__(self, root, port):
+        self.root, self.port = root, port
+        self.token = ''
+        self.profile = ''
+        self.workspace = None
+        self.pending = set()
+        self.page = 'Connections'
+        self.busy = False
+        self.completed = queue.Queue()
+        root.title('Sentry Administration')
+        root.geometry('1060x660')
+        root.minsize(760, 460)
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(1, weight=1)
+
+        toolbar = ttk.Frame(root, padding=(8, 5))
+        toolbar.grid(sticky='ew')
+        ttk.Label(toolbar, text='Connection profile').pack(side='left', padx=(0, 6))
+        self.selector = ttk.Combobox(toolbar, state='readonly', width=28)
+        self.selector.pack(side='left')
+        self.selector.bind('<<ComboboxSelected>>', self.change_profile)
+        ttk.Button(toolbar, text='Refresh', command=self.refresh).pack(side='left', padx=6)
+        self.access = ttk.Button(toolbar, text='Unlock', command=self.unlock)
+        self.access.pack(side='left')
+        self.apply = ttk.Button(toolbar, text='Restart changed collectors', command=self.restart_changed)
+        self.apply.pack(side='left', padx=6)
+        self.apply.state(['disabled'])
+
+        divider = ttk.Panedwindow(root, orient='horizontal')
+        divider.grid(row=1, sticky='nsew', padx=5)
+        self.tree = ttk.Treeview(divider, show='tree', selectmode='browse')
+        self.tree.column('#0', width=200, minwidth=153, stretch=True)
+        divider.add(self.tree, weight=0)
+        pane = ttk.Frame(divider, padding=(9, 2, 4, 2))
+        divider.add(pane, weight=1)
+        pane.columnconfigure(0, weight=1)
+        pane.rowconfigure(2, weight=1)
+        self.title = ttk.Label(pane, text=self.page, font='TkHeadingFont')
+        self.title.grid(sticky='w', pady=(3, 6))
+        self.actions = ttk.Frame(pane)
+        self.actions.grid(row=1, sticky='ew')
+        self.content = ttk.Frame(pane)
+        self.content.grid(row=2, sticky='nsew')
+        self.content.columnconfigure(0, weight=1)
+        self.content.rowconfigure(0, weight=1)
+        for group, children in PAGES.items():
+            self.tree.insert('', 'end', group, text=group, open=True)
+            for page in children:
+                self.tree.insert(group, 'end', page, text=page)
+        self.tree.selection_set(self.page)
+        self.tree.bind('<<TreeviewSelect>>', self.navigate)
+
+        footer = ttk.Frame(root, padding=(8, 5))
+        footer.grid(row=2, sticky='ew')
+        self.status = tk.StringVar(value='Connecting to Sentry…')
+        self.access_text = tk.StringVar(value=f'127.0.0.1:{port}  |  Read-only')
+        ttk.Label(footer, textvariable=self.access_text).pack(side='right')
+        ttk.Label(footer, textvariable=self.status).pack(side='left', fill='x', expand=True)
+        root.bind('<F5>', lambda _event: self.refresh())
+        root.after(40, self.receive)
+        root.after_idle(self.refresh)
+
+    def submit(self, job, then, *, editor=None, token=None):
+        if self.busy:
+            return
+        self.busy = True
+        client = Client(self.port, self.token if token is None else token)
+        self.status.set('Working…')
+        if editor:
+            editor.error.set('Working…')
+
+        def worker():
+            try:
+                data = job(client)
+            except (ValueError, OSError, http.client.HTTPException) as exc:
+                self.completed.put((then, editor, None, str(exc) or 'Connection to Sentry failed'))
+            else:
+                self.completed.put((then, editor, data, None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def receive(self):
+        try:
+            then, editor, data, error = self.completed.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            try:
+                self.busy = False
+                if error:
+                    self.status.set(error)
+                    if editor and editor.window.winfo_exists():
+                        editor.error.set(error)
+                else:
+                    self.status.set('Ready')
+                    then(data)
+            finally:
+                self.root.after(50, self.receive)
+            return
+        self.root.after(50, self.receive)
+
+    def navigate(self, _event):
+        items = self.tree.selection()
+        if not items or items[0] in PAGES or items[0] == self.page:
+            return
+        self.page = items[0]
+        self.refresh()
+
+    def change_profile(self, _event):
+        self.profile = self.profile_ids[self.selector.current()]
+        self.refresh()
+
+    def unlock(self):
+        if self.busy:
+            return
+        if self.token:
+            self.token = ''
+            self.workspace = None
+            self.refresh()
+            return
+        token = simpledialog.askstring('Unlock administration', 'Admin token', show='*', parent=self.root)
+        if token:
+            def accept(_data):
+                self.token = token.strip()
+                self.refresh()
+
+            self.submit(lambda client: client.admin('workspace'), accept, token=token.strip())
+
+    def refresh(self, message=None):
+        if self.busy:
+            return
+        page, selected = self.page, self.profile
+        self.title.configure(text=page)
+        for item in (*self.content.winfo_children(), *self.actions.winfo_children()):
+            item.destroy()
+        self.access.configure(text='Lock' if self.token else 'Unlock')
+        self.access_text.set(f'127.0.0.1:{self.port}  |  ' + ('Unlocked' if self.token else 'Read-only'))
+        self.apply.state(['!disabled' if self.token and self.pending else 'disabled'])
+        self.submit(lambda client: self.fetch(client, page, selected),
+                    lambda result: self.display(page, selected, result, message))
+
+    @staticmethod
+    def fetch(client, page, profile):
+        connections = client.request('/v1/connections')['profiles']
+        workspace = client.admin('workspace') if client.token else None
+        key = profile if profile in connections else next(iter(connections), '')
+        paths = {'Target paths': ('paths',), 'Diagnostics and baselines': ('diagnostics', 'baseline-status', 'speed'),
+                 'Incidents': ('incidents',), 'Collection gaps': ('gaps',)}
+        data = {name: client.request(f'/v1/{name}?' + urlencode({'profile': key}))
+                for name in paths.get(page, ())}
+        if client.token and page == 'Dashboard data':
+            data['dashboard'] = client.admin('dashboard')
+        return connections, workspace, key, data
+
+    def display(self, page, selected, result, message):
+        if self.page != page or self.profile != selected:
+            self.refresh()
+            return
+        connections, self.workspace, self.profile, data = result
+        self.profile_ids = list(connections)
+        self.selector.configure(values=[f"{item['connection']['name']} ({key})" for key, item in connections.items()])
+        if self.profile in connections:
+            self.selector.current(self.profile_ids.index(self.profile))
+        profile = next((item for item in (self.workspace or {}).get('profiles', []) if item['id'] == self.profile), None)
+        views = {'Connections': self.connections, 'Target paths': self.paths, 'Monitored targets': self.targets,
+                 'Sampling and thresholds': self.settings, 'Diagnostics and baselines': self.diagnostics,
+                 'Incidents': self.incidents, 'Collection gaps': self.gaps, 'Collector services': self.services,
+                 'Configuration files': self.files, 'Dashboard data': self.dashboard}
+        if page in ('Monitored targets', 'Sampling and thresholds', 'Collector services', 'Configuration files',
+                    'Dashboard data') and not self.workspace:
+            ttk.Label(self.content, text='Unlock administration to open these settings.').grid(sticky='nw')
+        else:
+            views[page](connections, profile, data)
+        if message:
+            self.status.set(message)
+
+    def tool(self, text, command, enabled=True):
+        button = ttk.Button(self.actions, text=text, command=command)
+        button.pack(side='left', padx=(0, 5), pady=(0, 6))
+        if not enabled:
+            button.state(['disabled'])
+
+    def table(self, columns, rows, *, parent=None, open_row=None):
+        parent = parent if parent is not None else self.content
+        frame = ttk.Frame(parent)
+        frame.pack(fill='both', expand=True) if parent is not self.content else frame.grid(sticky='nsew')
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        keys = tuple(str(index) for index in range(len(columns)))
+        grid = ttk.Treeview(frame, columns=keys, show='headings', selectmode='browse')
+        vertical = ttk.Scrollbar(frame, command=grid.yview)
+        horizontal = ttk.Scrollbar(frame, orient='horizontal', command=grid.xview)
+        grid.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        grid.grid(sticky='nsew')
+        vertical.grid(column=1, row=0, sticky='ns')
+        horizontal.grid(column=0, row=1, sticky='ew')
+        metrics = font.nametofont('TkDefaultFont')
+        for index, (key, header) in enumerate(zip(keys, columns)):
+            grid.heading(key, text=header, anchor='w')
+            longest = max((metrics.measure(_shown(line[index])) for line in rows), default=0)
+            grid.column(key, width=min(420, max(95, metrics.measure(header) + 24, longest + 20)), minwidth=72)
+        for index, line in enumerate(rows):
+            grid.insert('', 'end', str(index), values=tuple(_shown(item) for item in line))
+        if rows:
+            grid.selection_set('0')
+            grid.focus('0')
+
+        def selected():
+            items = grid.selection()
+            return int(items[0]) if items else None
+
+        if open_row:
+            def activate(event):
+                row = grid.identify_row(event.y) if event.type == tk.EventType.ButtonPress else grid.focus()
+                if row:
+                    open_row(int(row))
+
+            grid.bind('<Double-1>', activate)
+            grid.bind('<Return>', activate)
+        return selected
+
+    def connections(self, connections, _profile, _data):
+        self.table(('Profile', 'Interface', 'Status', 'IPv4 address', 'Last observation (UTC)'),
+                   [(item['connection']['name'], key, item['status'], ', '.join(item['connection'].get('ipv4') or []),
+                     item.get('last_sample_at')) for key, item in connections.items()])
+
+    def paths(self, _connections, _profile, data):
+        self.table(('Target', 'Status', 'Paths'), [(item['label'], item['state'], ' | '.join(
+            f"{key}: {path['result']}" + (f" via {path['route']['next_hop']}" if (path.get('route') or {}).get('next_hop') else '')
+            for key, path in item['paths'].items())) for item in data['paths']['targets']])
+
+    def save(self, document, change, editor):
+        def saved(result):
+            self.pending.update(result['affected_profiles'])
+            if editor.window.winfo_exists():
+                editor.window.destroy()
+            self.refresh(result['message'])
+
+        self.submit(lambda client: client.admin('save', {'document': document['id'], 'revision': document['revision'],
+                                                          **change}), saved, editor=editor)
+
+    def targets(self, _connections, profile, _data):
+        records = profile['targets']
+        names = {doc['id']: doc['name'] for doc in self.workspace['documents']}
+        edit = lambda index: self.load_target(profile, records[index])
+        selected = self.table(('Name', 'Address or URL', 'Role', 'Seconds', 'On failure', 'Source'),
+                              [(item.get('label', item['name']), item.get('ping', item.get('url')), item['role'],
+                                item['interval_s'], 'Incident' if item.get('incident_on_failure', True) else 'Status only',
+                                names.get(item['document'])) for item in records], open_row=edit)
+        self.tool('Add…', lambda: self.load_target(profile, None))
+        self.tool('Properties…', lambda: edit(selected()) if selected() is not None else None, bool(records))
+
+    def load_target(self, profile, target):
+        sources = {f"{doc['name']} ({doc['id']})": doc['id'] for doc in self.workspace['documents']
+                   if profile['id'] in doc['profiles']}
+        key = target['document'] if target else profile['id']
+        self.submit(lambda client: client.document(key), lambda doc: self.target_editor(doc, target, sources))
+
+    def target_editor(self, doc, target, sources):
+        editor = Editor(self, 'Target properties' if target else 'Add monitored target')
+        raw = next((item for item in doc['values'].get('endpoints', []) if target and item['name'] == target['name']), {})
+        display = next(key for key, value in sources.items() if value == doc['id'])
+        source = editor.field(editor.body, 'Configuration file', 'document', display, choices=list(sources))
+        if target:
+            source.configure(state='disabled')
+        editor.field(editor.body, 'Target ID', 'name', raw.get('name'), readonly=bool(target))
+        editor.field(editor.body, 'Display label', 'label', raw.get('label'))
+        editor.field(editor.body, 'Role', 'role', raw.get('role', 'host'), choices=('host', 'service', 'gateway', 'uplink'))
+        editor.field(editor.body, 'Check type', 'kind', 'url' if 'url' in raw else 'ping', choices=('ping', 'url'))
+        editor.field(editor.body, 'IP address, name, or URL', 'address', raw.get('ping', raw.get('url')))
+        for name, label in (('interval_s', 'Interval (s, blank for profile default)'), ('expected_status', 'Expected HTTP status'),
+                            ('expected_body', 'Expected body'), ('hourly_url', 'Hourly application URL'),
+                            ('hourly_expected_status', 'Expected hourly HTTP status'), ('hourly_expected_body', 'Expected hourly body')):
+            editor.field(editor.body, label, name, raw.get(name))
+        editor.field(editor.body, 'Open incident on failure', 'incident_on_failure', raw.get('incident_on_failure', True))
+
+        def save_target():
+            values = editor.get()
+            new = {'name': values['name'].strip(), 'role': values['role'], values['kind']: values['address'].strip(),
+                   'incident_on_failure': values['incident_on_failure']}
+            keys = ['label', 'interval_s', 'hourly_url', 'hourly_expected_status', 'hourly_expected_body']
+            if values['kind'] == 'url':
+                keys.extend(('expected_status', 'expected_body'))
+            try:
+                for key in keys:
+                    if values[key]:
+                        new[key] = int(values[key]) if key.endswith(('status', '_s')) else values[key]
+            except ValueError:
+                editor.error.set('Intervals and HTTP statuses must be whole numbers.')
+                return
+            change = {'operation': 'target', 'original_name': raw.get('name'), 'target': new}
+            owner = sources[values['document']]
+            if owner == doc['id']:
+                self.save(doc, change, editor)
+            else:
+                self.submit(lambda client: client.document(owner), lambda other: self.save(other, change, editor), editor=editor)
+
+        if target:
+            def remove():
+                if messagebox.askyesno('Remove target', f"Remove {raw['name']} from {display}?", parent=editor.window):
+                    self.save(doc, {'operation': 'remove-target', 'original_name': raw['name']}, editor)
+
+            ttk.Button(editor.buttons, text='Remove', command=remove).pack(side='left')
+        editor.finish('Save', save_target)
+
+    def settings(self, _connections, profile, _data):
+        self.table(('Connection', 'Interface', 'Speed peer'),
+                   [(profile['name'], profile['id'], 'Configured' if profile['speed_configured'] else 'Disabled')],
+                   open_row=lambda _index: self.load_settings(profile))
+        self.tool('Properties…', lambda: self.load_settings(profile))
+
+    def load_settings(self, profile):
+        self.submit(lambda client: client.document(profile['id']), lambda doc: self.edit_settings(doc, profile))
+
+    def edit_settings(self, doc, profile):
+        raw = doc['values']
+        speed = raw.get('speed', {})
+        editor = Editor(self, 'Sampling and thresholds')
+        book = ttk.Notebook(editor.body)
+        book.grid(columnspan=2, sticky='nsew')
+
+        def tab(title):
+            area = ttk.Frame(book, padding=8)
+            area.columnconfigure(1, weight=1)
+            book.add(area, text=title)
+            return area
+
+        general, collection, peer = tab('Connection'), tab('Sampling'), tab('Speed tests')
+        editor.field(general, 'Display name', 'connection_name', raw.get('connection_name', profile['name']))
+        editor.field(general, 'DNS server (IPv4)', 'dns_server', raw.get('dns_server'))
+        editor.field(general, 'Record Wi-Fi network name', 'record_ssid', raw.get('record_ssid', False))
+        for label, key, default in COLLECTION:
+            editor.field(collection, label, key, raw.get(key, default))
+        editor.field(peer, 'Download peer URL', 'url', speed.get('url'))
+        for label, key, default in SPEED:
+            editor.field(peer, label, 'speed_' + key, speed.get(key, default))
+        editor.field(peer, 'Run automatically on high latency', 'automatic', speed.get('automatic', True))
+        editor.field(peer, 'Include in hourly diagnostics', 'hourly_speed', raw.get('hourly_speed', False))
+        editor.field(peer, 'Include in daily baseline', 'baseline_speed', raw.get('baseline_speed', False))
+
+        def save_settings():
+            values = editor.get()
+            patch = {key: values[key] for key in ('connection_name', 'dns_server', 'record_ssid', 'hourly_speed', 'baseline_speed')}
+            patch['dns_server'] = patch['dns_server'].strip() or None
+            try:
+                patch.update({key: type(default)(values[key]) for _label, key, default in COLLECTION})
+                if values['url'].strip():
+                    patch['speed'] = {'url': values['url'].strip(), 'automatic': values['automatic'],
+                                      **{key: type(default)(values['speed_' + key]) for _label, key, default in SPEED}}
+                else:
+                    patch.update(speed=None, hourly_speed=False, baseline_speed=False)
+            except ValueError:
+                editor.error.set('Enter numeric values in the sampling and speed fields.')
+                return
+            self.save(doc, {'operation': 'settings', 'values': patch}, editor)
+
+        editor.finish('Save', save_settings)
+
+    def diagnostics(self, _connections, profile, data):
+        book = ttk.Notebook(self.content)
+        book.grid(sticky='nsew')
+        periodic, baseline, speed = data['diagnostics'], data['baseline-status'], data['speed']
+        for name, headers, rows in (
+            ('Recent checks', ('Started (UTC)', 'Kind', 'Completed (UTC)', 'Applications'),
+             [(entry['started_at'], entry['kind'], entry['completed_at'], ', '.join(
+                 f"{key}: {item['result']}" for key, item in (entry.get('measurements') or {}).get('program_checks', {}).items()))
+              for entry in periodic['diagnostics']]),
+            ('Baselines', ('Kind', 'From (UTC)', 'Through (UTC)', 'Status', 'Rounds'),
+             [(item.get('kind'), item.get('from'), item.get('through'), item.get('state'),
+               f"{item.get('rounds', 0)}/{item.get('expected_rounds', 0)}")
+              for entry in baseline['recent'] if (item := entry.get('measurements'))]),
+            ('Speed tests', ('When (UTC)', 'Kind', 'Result', 'Download (Mbps)'),
+             [(entry['completed_at'] or entry['started_at'], entry['kind'], item.get('result', 'pending'), item.get('mbps'))
+              for entry in speed['tests'] if (item := (entry.get('measurements') or {}).get('speed', {})) is not None]),
+        ):
+            tab = ttk.Frame(book)
+            book.add(tab, text=name)
+            self.table(headers, rows, parent=tab)
+            if name == 'Baselines' and baseline['queued']:
+                ttk.Label(tab, text='A baseline is queued.').pack(anchor='w', padx=4)
+            if name == 'Speed tests' and speed['enabled']:
+                ttk.Label(tab, text=f"Attempts in 24 hours: {speed['budget']['used']}/{speed['budget']['limit']}").pack(anchor='w', padx=4)
+        if profile:
+            self.tool('Request baseline…', lambda: self.baseline(profile))
+            self.tool('Request speed test', lambda: self.action(profile['id'], 'speed'), profile['speed_configured'])
+
+    def baseline(self, profile):
+        editor = Editor(self, 'Request baseline')
+        editor.field(editor.body, 'Window (minutes)', 'minutes', 30)
+        editor.field(editor.body, 'Start a new window now', 'fresh', False)
+        speed = editor.field(editor.body, 'Include speed test', 'speed', False)
+        if not profile['speed_configured']:
+            speed.state(['disabled'])
+
+        def request():
+            values = editor.get()
+            try:
+                values['minutes'] = int(values['minutes'])
+            except ValueError:
+                editor.error.set('Enter a whole number of minutes.')
+                return
+            self.action(profile['id'], 'baseline', editor=editor, **values)
+
+        editor.finish('Request', request)
+
+    def action(self, key, action, editor=None, **options):
+        def done(result):
+            if action in ('start', 'restart'):
+                self.pending.discard(key)
+            if editor and editor.window.winfo_exists():
+                editor.window.destroy()
+            self.refresh(result['message'])
+
+        self.submit(lambda client: client.admin('action', {'profile': key, 'action': action, **options}), done, editor=editor)
+
+    def incidents(self, _connections, _profile, data):
+        records = data['incidents']['incidents']
+        selected = self.table(('ID', 'Target', 'State', 'Start (UTC)', 'End (UTC)', 'Coverage'),
+                              [(item['id'], item['target'], item['status'], item['started_at'], item['ended_at'],
+                                item.get('coverage')) for item in records],
+                              open_row=lambda index: self.export_incident(records[index]))
+        self.tool('Save report…', lambda: self.export_incident(records[selected()]) if selected() is not None else None,
+                  bool(records))
+
+    def export_incident(self, record):
+        if record['status'] != 'closed':
+            self.status.set('A report is available when the incident closes.')
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension='.md',
+                                            initialfile=f"incident-{record['id']}.md", filetypes=[('Markdown', '*.md')])
+        if path:
+            url = f"/v1/incidents/{record['id']}/report?" + urlencode({'profile': self.profile})
+
+            def write(client):
+                return Path(path).write_text(client.request(url, text=True), encoding='utf-8')
+
+            self.submit(write, lambda _result: self.status.set(f'Saved {Path(path).name}'))
+
+    def gaps(self, _connections, _profile, data):
+        self.table(('Last observation (UTC)', 'Next observation (UTC)', 'Seconds', 'Reason'),
+                   [(gap['last_sample_at'], gap['next_sample_at'], gap['between_samples_s'], gap.get('reason'))
+                    for gap in data['gaps']['gaps']])
+
+    def services(self, _connections, _profile, _data):
+        profiles = self.workspace['profiles']
+        selected = self.table(('Profile', 'Unit', 'State'), [(profile['name'], profile['service'].get('unit'),
+                                                               profile['service']['state']) for profile in profiles])
+
+        def invoke(action):
+            index = selected()
+            if index is None:
+                return
+            profile = profiles[index]
+            if not profile['service']['available']:
+                self.status.set('This collector is managed externally.')
+                return
+            if action != 'stop' or messagebox.askyesno('Stop collector', f"Stop collection for {profile['name']}?", parent=self.root):
+                self.action(profile['id'], action)
+
+        for name in ('Start', 'Stop', 'Restart'):
+            self.tool(name, lambda action=name.lower(): invoke(action))
+
+    def restart_changed(self):
+        profiles = [item['id'] for item in (self.workspace or {}).get('profiles', [])
+                    if item['id'] in self.pending and item['service']['available']]
+
+        def restart(client):
+            completed = []
+            for key in profiles:
+                try:
+                    client.admin('action', {'profile': key, 'action': 'restart'})
+                except (ValueError, OSError, http.client.HTTPException) as exc:
+                    return completed, str(exc)
+                completed.append(key)
+            return completed, None
+
+        def done(result):
+            completed, error = result
+            self.pending.difference_update(completed)
+            self.apply.state(['!disabled' if self.pending else 'disabled'])
+            if error:
+                self.status.set(error)
+            else:
+                self.refresh('Collector restart requested.')
+
+        if profiles:
+            self.submit(restart, done)
+        else:
+            self.status.set('Restart externally managed collectors from their terminal.')
+
+    def files(self, _connections, _profile, _data):
+        records = self.workspace['documents']
+        edit = lambda index: self.submit(lambda client: client.document(records[index]['id']), self.edit_file)
+        selected = self.table(('File', 'Type', 'Profiles'), [(item['name'], item['kind'], ', '.join(item['profiles']))
+                                                             for item in records], open_row=edit)
+        self.tool('Edit TOML…', lambda: edit(selected()) if selected() is not None else None, bool(records))
+
+    def edit_file(self, document):
+        editor = Editor(self, f"Edit configuration — {document['id']}")
+        editor.window.geometry('730x500')
+        editor.body.rowconfigure(0, weight=1)
+        editor.body.columnconfigure(0, weight=1)
+        text = tk.Text(editor.body, wrap='none', font='TkFixedFont', undo=True)
+        text.insert('1.0', document['text'])
+        text.grid(sticky='nsew')
+        bar = ttk.Scrollbar(editor.body, command=text.yview)
+        bar.grid(row=0, column=1, sticky='ns')
+        editor.body.columnconfigure(1, weight=0)
+        text.configure(yscrollcommand=bar.set)
+        editor.focus = text
+        editor.finish('Validate and save', lambda: self.save(document, {'operation': 'text', 'text': text.get('1.0', 'end-1c')}, editor))
+
+    def dashboard(self, _connections, _profile, data):
+        feed = data['dashboard']
+        self.table(('Property', 'Value'), [('Listener', 'Running' if feed['listening'] else 'Stopped'),
+                                            ('Data API URL', feed['url']), ('Bind address', feed['address']),
+                                            ('Port', feed['port']), ('Allowed browser origin', feed['origin']),
+                                            ('Status detail', feed['error'])],
+                   open_row=lambda _index: self.edit_dashboard(feed))
+        self.tool('Properties…', lambda: self.edit_dashboard(feed))
+        self.tool('Copy URL', lambda: self.copy(feed['url'], 'Dashboard URL copied'), bool(feed['url']))
+        self.tool('Copy data token', lambda: self.copy(feed['token'], 'Dashboard token copied'), bool(feed['token']))
+
+    def copy(self, text, message):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status.set(message)
+
+    def edit_dashboard(self, feed):
+        editor = Editor(self, 'Dashboard data properties')
+        editor.field(editor.body, 'Enable dashboard listener', 'enabled', feed['enabled'])
+        editor.field(editor.body, 'Listen on IPv4 address', 'address', feed['address'], choices=feed['addresses'])
+        editor.field(editor.body, 'TCP port', 'port', feed['port'])
+        editor.field(editor.body, 'Allowed browser origin (optional)', 'origin', feed['origin'])
+        editor.field(editor.body, 'Replace dashboard access token', 'rotate_token', False)
+        ttk.Label(editor.body, text='Pick loopback for a tunnel or reverse proxy.', wraplength=380).grid(
+            columnspan=2, sticky='w', pady=(8, 0))
+
+        def configure():
+            values = editor.get()
+            try:
+                values['port'] = int(values['port'])
+            except ValueError:
+                editor.error.set('Enter a port number.')
+                return
+            values['origin'] = values['origin'].strip()
+            values['revision'] = feed['revision']
+
+            def saved(_result):
+                if editor.window.winfo_exists():
+                    editor.window.destroy()
+                self.refresh('Dashboard listener settings applied.')
+
+            self.submit(lambda client: client.admin('dashboard', values), saved, editor=editor)
+
+        editor.finish('Apply', configure)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--port', type=int, default=8766, help='local SSH forwarding port')
+    options = parser.parse_args()
+    if not 1 <= options.port <= 65535:
+        parser.error('Port must be between 1 and 65535')
+    root = tk.Tk()
+    Desktop(root, options.port)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

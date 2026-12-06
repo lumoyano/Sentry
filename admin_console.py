@@ -14,12 +14,10 @@ from urllib.parse import urlsplit
 
 import baselines
 import config
+from dashboard_feed import Feed
 
 
-ASSETS = Path(__file__).resolve().parent / 'admin_ui'
 MAX_BODY = 64 * 1024
-STATIC = {'/admin': ('index.html', 'text/html'), '/admin/': ('index.html', 'text/html'),
-          '/admin/app.js': ('app.js', 'text/javascript'), '/admin/styles.css': ('styles.css', 'text/css')}
 SETTINGS = {'connection_name', 'record_ssid', 'connection_medium', 'dns_server', 'interval_s', 'probe_timeout_s',
             'latency_threshold_ms', 'failure_confirmations', 'recovery_confirmations', 'raw_retention_days',
             'hourly_interval_s', 'hourly_speed', 'baseline_hour', 'baseline_window_min', 'baseline_min_coverage',
@@ -113,6 +111,10 @@ class Console:
         self.token = ensure_token(self.paths[self.default])
         self.request_speed = request_speed
         self.lock = threading.RLock()
+        self.dashboard = None
+
+    def start_dashboard(self, handler):
+        self.dashboard = Feed(self.paths[self.default].parent, handler, _atomic_write)
 
     def documents(self):
         documents = {key: {'path': path, 'kind': 'profile', 'profiles': [key]} for key, path in self.paths.items()}
@@ -266,18 +268,8 @@ class Console:
         if not _host_ok(authority):
             handler.send_payload(403, {'error': 'Local host required'})
             return
-        if method == 'GET' and path in STATIC:
-            filename, content_type = STATIC[path]
-            body = (ASSETS / filename).read_bytes()
-            handler.send_response(200)
-            handler.send_header('Content-Type', content_type + '; charset=utf-8')
-            handler.send_header('Content-Length', str(len(body)))
-            handler.send_header('Cache-Control', 'no-store')
-            handler.send_header('Content-Security-Policy', "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'")
-            handler.send_header('Referrer-Policy', 'no-referrer')
-            handler.send_header('X-Content-Type-Options', 'nosniff')
-            handler.end_headers()
-            handler.wfile.write(body)
+        if not path.startswith('/admin/api/'):
+            handler.send_payload(404, {'error': 'Use the Sentry desktop administrator'})
             return
         auth = handler.headers.get('Authorization', '')
         if not auth.startswith('Bearer ') or not hmac.compare_digest(auth[7:].encode(), self.token.encode()):
@@ -288,7 +280,9 @@ class Console:
                 payload = self.workspace()
             elif method == 'GET' and path == '/admin/api/document':
                 payload = self.document(query.get('id', [''])[0])
-            elif method == 'POST' and path in ('/admin/api/save', '/admin/api/action'):
+            elif method == 'GET' and path == '/admin/api/dashboard' and self.dashboard:
+                payload = self.dashboard.snapshot()
+            elif method == 'POST' and path in ('/admin/api/save', '/admin/api/action', '/admin/api/dashboard'):
                 if handler.headers.get('Origin') != 'http://' + authority:
                     handler.send_payload(403, {'error': 'Use the control panel on this origin'})
                     return
@@ -297,7 +291,14 @@ class Console:
                 body = json.loads(raw)
                 if not isinstance(body, dict):
                     raise ValueError('Expected a JSON object')
-                payload = self.save(body) if path.endswith('/save') else self.action(body)
+                if path.endswith('/dashboard'):
+                    if not self.dashboard:
+                        raise ValueError('Dashboard data settings are unavailable')
+                    payload = self.dashboard.configure(body)
+                    if payload is None:
+                        raise Conflict('Dashboard settings changed. Reopen them before saving.')
+                else:
+                    payload = self.save(body) if path.endswith('/save') else self.action(body)
             else:
                 handler.send_payload(404, {'error': 'Unknown admin route'})
                 return

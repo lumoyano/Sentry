@@ -1,31 +1,48 @@
 # Sentry Administration
 
-The console is served under `/admin/` by the same loopback process as the read-only `/v1` API. It presents a navigation tree, a working pane, and an actions pane. View live profile status, paths, incidents, gaps, and diagnostic history before unlocking changes.
+The desktop administrator uses a navigation tree, lists, and Properties dialogs. It runs on the workstation or on the Pi's desktop with Python and Tk. Status is available as soon as it connects. Configuration changes and collector controls require the admin token.
 
-## Open the Pi console
+## Connection
 
-Forward the existing loopback API over SSH and visit `http://127.0.0.1:8766/admin/`. The supervised Sentry API unit enables the console with `--admin`. For an unsupervised preview, add `--admin` to the normal `serve` command.
+From the workstation, forward the Pi's management port over SSH. Use the actual Pi username and address. Reuse the existing tunnel when it already forwards this port.
 
-To unlock configuration changes, run this from the Pi's terminal or an existing SSH session. The command prints a private token for that deployment. Paste it in **Admin access** in your browser tab; keep it out of shared logs and screenshots.
+```sh
+ssh -N -L 127.0.0.1:8766:127.0.0.1:8766 <pi-user>@<pi-wifi-ip>
+```
+
+From the Sentry checkout on the workstation, open the desktop administrator.
+
+```powershell
+python admin_desktop.py
+```
+
+Use `--port` if the local tunnel listens on a different port. The supervised Pi API uses `--admin`. On the Pi, retrieve the existing token with the following command and paste it in **Unlock**. The desktop app holds the token in memory until you lock it or close the window.
 
 ```sh
 python3 ~/sentry-wifi/current/monitor.py --config ~/sentry-wifi/wifi.toml admin-token
 ```
 
-The token stays in tab memory until the tab reloads or you lock the controls. The console accepts local HTTP hosts over the SSH tunnel and requires a same-origin request and token for changes.
+## Desktop views
 
-## Manage the system
-
-| Page | What you can do |
+| View | Operation |
 | --- | --- |
-| Overview | See connection freshness and target reachability on each path. |
-| Monitored targets | Add, edit, or remove a host or application. Set IP or URL, cadence, expectations, and incident policy. Shared targets display their inventory file. |
-| Sampling & thresholds | Set collection timing, confirmation counts, history retention, daily baseline, and speed-test limits. |
-| Diagnostics & baselines | Request a manual baseline or speed test, then review the queue and recent results. Requests use the collector's existing budget and configuration. |
-| Incidents & gaps | Open incident history, download closed reports, and see gaps separately. |
-| Collector services | Start, stop, or restart the configured Wi-Fi and Ethernet collector units under the Pi user account. |
-| Configuration files | Edit TOML directly for routing, shared inventory, or advanced settings. The panel validates changes across affected profiles before saving. |
+| Connections, Target paths | Review link freshness and the route and outcome for each monitored path. |
+| Monitored targets | Add or edit a host or application. Set its cadence, HTTP expectations, and incident policy. |
+| Sampling and thresholds | Set the connection name, resolver, sampling, retention, baseline, and speed-test limits. |
+| Diagnostics and baselines | See recent checks, baseline windows and speed tests. Request a manual test. |
+| Incidents, Collection gaps | Review history and save closed incident reports to a local file. |
+| Collector services | Start, stop, or restart a configured Pi collector. |
+| Configuration files | Open and validate advanced settings in a TOML editor. |
+| Dashboard data | Configure a separate read-only listener and copy its URL or access token. |
 
-Saving writes the configuration atomically and checks for conflicting edits. Use **Restart changed collectors** to apply the settings to the running process. Database paths, interface IDs, and inventory paths are deployment settings. Editing a shared target applies to every profile that uses that inventory after those collectors restart. Removing a target closes any existing open incident as a configuration change and preserves the recorded evidence.
+Select a record and choose **Properties** or double-click it. Saving validates settings and checks for concurrent edits. Use **Restart changed collectors** to apply edits. Edits to a shared target cover each profile that uses its inventory. Removing a target preserves incident evidence and closes an open incident as a configuration change.
 
-Form edits normalize TOML layout. Use the configuration editor to keep the surrounding comments and formatting when making a manual edit.
+## Dashboard data listener
+
+Under **Configuration → Dashboard data → Properties**, enable the listener, choose a specific Pi IPv4 address and TCP port, and click **Apply**. The default address is `127.0.0.1`. Apply starts or stops the listener immediately and saves the choice across API restarts. If a new address or port is unavailable, the previous listener keeps running. Settings are stored beside the Pi's primary profile in `dashboard-feed.json`.
+
+The listener provides the existing `/v1/` read-only routes and uses a separate bearer token. Copy the base URL and token with the buttons on the Dashboard data page. If a browser dashboard is served from a different origin, enter its exact origin such as `https://dashboard.example`. The dashboard frontend is served separately. Use a loopback listener with an SSH tunnel or HTTPS reverse proxy for encrypted access. Selecting a LAN address serves HTTP directly on that interface.
+
+```sh
+curl -H "Authorization: Bearer $SENTRY_DASHBOARD_TOKEN" http://127.0.0.1:8770/v1/connections
+```
