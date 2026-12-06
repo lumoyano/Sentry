@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sentry Administration</title>
+  <link rel="stylesheet" href="/admin/styles.css">
+  <script src="/admin/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">S</span><strong>Sentry</strong><span class="product-title">Administration</span></div>
+    <div class="top-controls">
+      <label class="profile-label" for="profile">Connection</label><select id="profile" aria-label="Selected connection"></select>
+      <button id="refresh" class="button top-button" type="button">Refresh</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside class="navigation">
+      <h2>Console tree</h2>
+      <nav aria-label="Administration">
+        <div class="tree-root">Sentry locally</div>
+        <button type="button" data-page="overview" aria-current="page">Overview</button>
+        <button type="button" data-page="targets">Monitored targets</button>
+        <button type="button" data-page="settings">Sampling &amp; thresholds</button>
+        <button type="button" data-page="diagnostics">Diagnostics &amp; baselines</button>
+        <button type="button" data-page="incidents">Incidents &amp; gaps</button>
+        <button type="button" data-page="services">Collector services</button>
+        <button type="button" data-page="files">Configuration files</button>
+      </nav>
+    </aside>
+    <main id="content" aria-labelledby="page-title">
+      <div class="page-heading">
+        <p class="crumb" id="breadcrumb">Sentry / Overview</p>
+        <h1 id="page-title">Overview</h1>
+        <p id="page-summary">Connection status and monitored paths.</p>
+      </div>
+      <div id="notice" role="status" aria-live="polite" hidden></div>
+      <section id="view" aria-live="off"><p class="empty">Loading connection status…</p></section>
+    </main>
+    <aside class="action-pane" aria-labelledby="actions-title">
+      <h2 id="actions-title">Actions</h2>
+      <div id="page-actions"></div>
+      <section class="access" aria-labelledby="access-title">
+        <h3 id="access-title">Admin access</h3>
+        <p id="access-state">Read-only</p>
+        <form id="unlock">
+          <label for="token">Admin token</label>
+          <input id="token" name="token" type="password" autocomplete="off" required>
+          <button class="button primary" type="submit">Unlock controls</button>
+        </form>
+        <button id="lock" class="button" type="button" hidden>Lock controls</button>
+      </section>
+    </aside>
+  </div>
+</body>
+</html>

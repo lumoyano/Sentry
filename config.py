@@ -40,9 +40,16 @@ def _validate_url(url, dns_server):
     _validate_host(target.hostname, dns_server)
 
 
-def load(path):
+def read_toml(path, overrides=None):
+    path = path.resolve()
+    if overrides and path in overrides:
+        return tomllib.loads(overrides[path])
     with path.open('rb') as handle:
-        raw = tomllib.load(handle)
+        return tomllib.load(handle)
+
+
+def load(path, overrides=None):
+    raw = read_toml(path, overrides)
     unknown = set(raw) - {
         'database', 'interface', 'interval_s', 'probe_timeout_s', 'latency_threshold_ms',
         'failure_confirmations', 'recovery_confirmations', 'raw_retention_days',
@@ -99,8 +106,7 @@ def load(path):
         inventory_path = raw['endpoints_file']
         if not isinstance(inventory_path, str) or not inventory_path.strip():
             raise ValueError('endpoints_file must be a TOML file path')
-        with (path.parent / inventory_path).open('rb') as handle:
-            inventory = tomllib.load(handle)
+        inventory = read_toml(path.parent / inventory_path, overrides)
         if set(inventory) != {'endpoints'} or not isinstance(inventory['endpoints'], list):
             raise ValueError('endpoints_file must contain only [[endpoints]] entries')
         endpoints = [*endpoints, *inventory['endpoints']]

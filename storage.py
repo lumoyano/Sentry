@@ -53,7 +53,7 @@ def connect(path, read_only=False):
     return db
 
 
-def initialize(path, exempt_targets=(), interval=5):
+def initialize(path, exempt_targets=(), interval=5, active_targets=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as db, db:
         db.executescript(SCHEMA)
@@ -67,14 +67,16 @@ def initialize(path, exempt_targets=(), interval=5):
         db.execute("UPDATE diagnostics SET kind='baseline_interrupted', slot=slot || ':' || id "
                    "WHERE kind='baseline' AND completed_at IS NULL")
         db.execute("UPDATE incidents SET coverage = 'incomplete' WHERE ended_at IS NULL")
-        if exempt_targets:
-            placeholders = ','.join('?' for _ in exempt_targets)
-            active = db.execute("SELECT * FROM incidents WHERE kind='unreachable' AND ended_at IS NULL "
-                                f'AND target IN ({placeholders})', exempt_targets).fetchall()
+        if exempt_targets or active_targets is not None:
+            active = db.execute("SELECT * FROM incidents WHERE kind='unreachable' AND ended_at IS NULL").fetchall()
             for row in active:
-                stopped = max(row['started_at'], time.time())
-                reason = json.dumps({'closure_reason': 'incident_policy_disabled'})
-                _close(db, row['id'], stopped, reason)
+                if row['target'] in exempt_targets:
+                    reason = 'incident_policy_disabled'
+                elif active_targets is not None and row['target'] not in active_targets:
+                    reason = 'target_removed'
+                else:
+                    continue
+                _close(db, row['id'], max(row['started_at'], time.time()), json.dumps({'closure_reason': reason}))
 
 
 def _incident(row, db=None):
@@ -115,7 +117,9 @@ def _report(incident):
         f"- Coverage: {incident['coverage']}",
     ]
     if incident['closure_reason']:
-        lines.append('- Closed because incident tracking was disabled for this target. Recovery time is unknown.')
+        reason = ('this target was removed from the configuration' if incident['closure_reason'] == 'target_removed'
+                  else 'incident tracking was disabled for this target')
+        lines.append(f'- Closed because {reason}. Recovery time is unknown.')
     elif incident['coverage'] == 'incomplete' or incident.get('collection_gaps'):
         lines.append('- Evidence span includes an observation gap. Outage duration is unknown.')
     else:

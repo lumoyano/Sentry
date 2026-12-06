@@ -6,6 +6,8 @@ For the Windows spare PC, use the [wired-host simulator](docs/WIRED_HOST.md) to 
 
 For independent host and application schedules, passive Wi-Fi telemetry, manual speed tests, or running both connections through one API, see [connection profiles](docs/CONNECTIONS.md).
 
+For a local administration panel with target and schedule editors, diagnostic actions, and collector controls, see [Sentry Administration](docs/ADMIN.md).
+
 ## What runs
 
 | When | What Sentry does |

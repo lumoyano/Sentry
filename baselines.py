@@ -45,8 +45,9 @@ def queue(settings, minutes, fresh=False, speed=False):
             handle.write(json.dumps(request))
     except FileExistsError:
         print('A baseline is already queued. Check /v1/baseline-status.')
-    else:
-        print(f"Baseline queued. Window {utc(request['start'])} to {utc(end)}.")
+        return False
+    print(f"Baseline queued. Window {utc(request['start'])} to {utc(end)}.")
+    return True
 
 
 def queued(settings):

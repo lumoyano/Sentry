@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import config
 import baselines
+import admin_console
 import insights
 import probes
 import storage
@@ -153,8 +154,9 @@ def queue_speed(settings):
         path.touch(mode=0o600, exist_ok=False)
     except FileExistsError:
         print('A speed request is already queued. Check /v1/speed for details.')
-    else:
-        print('Speed test queued for the collector. Check /v1/speed for status and results.')
+        return False
+    print('Speed test queued for the collector. Check /v1/speed for status and results.')
+    return True
 
 
 def diagnostic_candidates(settings, now, first_round_at, speed_blocker, speed_requested, requested_slot=None):
@@ -206,7 +208,7 @@ def collect(settings):
     endpoint_options = {target['name']: target for target in settings['endpoints']}
     exempt_targets = tuple(name for name, target in endpoint_options.items() if not target.get('incident_on_failure', True))
     with collector_lock(path):
-        storage.initialize(path, exempt_targets, interval)
+        storage.initialize(path, exempt_targets, interval, {*endpoint_options, telemetry.link_key(settings)})
         with closing(storage.connect(path)) as db, ThreadPoolExecutor(max_workers=8) as probes_pool, \
                 ThreadPoolExecutor(max_workers=1) as diagnostics_pool:
             deadline = time.monotonic()
@@ -431,14 +433,16 @@ def paths_overview(profiles, now):
     return {'targets': list(grouped.values())}
 
 
-def api_handler(settings, included=()):
-    profiles = {profile_key(item): item for item in (settings, *included)}
-    if len(profiles) != 1 + len(included):
+def api_handler(settings, included=(), console=None):
+    default_profiles = {profile_key(item): item for item in (settings, *included)}
+    if len(default_profiles) != 1 + len(included):
         raise ValueError('Each served profile must use a distinct interface')
-    if len({item['database'] for item in profiles.values()}) != len(profiles):
+    if len({item['database'] for item in default_profiles.values()}) != len(default_profiles):
         raise ValueError('Each served profile must use a separate SQLite database')
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 5
+
         def send_payload(self, status, payload, content_type='application/json'):
             content = (json.dumps(payload, allow_nan=False) + '\n' if content_type == 'application/json' else payload).encode('utf-8')
             self.send_response(status)
@@ -451,6 +455,15 @@ def api_handler(settings, included=()):
         def do_GET(self):
             request = urlsplit(self.path)
             route = request.path
+            if console and (route == '/admin' or route.startswith('/admin/')):
+                try:
+                    query = parse_qs(request.query, max_num_fields=8)
+                except ValueError:
+                    self.send_payload(400, {'error': 'Invalid query'})
+                    return
+                console.handle(self, route, 'GET', query)
+                return
+            profiles = console.profiles if console else default_profiles
             if route == '/v1/connections':
                 self.send_payload(200, connection_overview(profiles, time.time()))
                 return
@@ -519,6 +532,23 @@ def api_handler(settings, included=()):
                 return
             self.send_payload(200, payload)
 
+        def do_POST(self):
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 <= length <= admin_console.MAX_BODY:
+                    raise ValueError
+                data = self.rfile.read(length)
+                if len(data) != length:
+                    raise ValueError
+            except (ValueError, TimeoutError):
+                self.send_payload(400, {'error': 'Invalid request size'})
+                return
+            route = urlsplit(self.path).path
+            if console and route.startswith('/admin/'):
+                console.handle(self, route, 'POST', {}, data)
+            else:
+                self.send_payload(404, {'error': 'not_found'})
+
     return Handler
 
 
@@ -528,6 +558,7 @@ def main():
     subcommands = parser.add_subparsers(dest='command', required=True)
     subcommands.add_parser('collect')
     subcommands.add_parser('request-speed')
+    subcommands.add_parser('admin-token', help='show the local console token at the terminal')
     baseline = subcommands.add_parser('request-baseline')
     baseline.add_argument('--minutes', type=int)
     baseline.add_argument('--fresh', action='store_true', help='collect the window starting now')
@@ -535,6 +566,7 @@ def main():
     serve = subcommands.add_parser('serve')
     serve.add_argument('--port', type=int, default=8765)
     serve.add_argument('--include', type=Path, action='append', default=[], help='also expose this connection config')
+    serve.add_argument('--admin', action='store_true', help='enable the authenticated local admin console')
     options = parser.parse_args()
     try:
         settings = config.load(options.config)
@@ -543,6 +575,8 @@ def main():
             collect(settings)
         elif options.command == 'request-speed':
             queue_speed(settings)
+        elif options.command == 'admin-token':
+            print(admin_console.ensure_token(options.config))
         elif options.command == 'request-baseline':
             minutes = options.minutes if options.minutes is not None else settings['baseline_window_min']
             if not 10 <= minutes <= 60:
@@ -550,7 +584,8 @@ def main():
             baselines.queue(settings, minutes, options.fresh, options.speed)
         else:
             included = [config.load(path) for path in options.include]
-            with ThreadingHTTPServer(('127.0.0.1', options.port), api_handler(settings, included)) as server:
+            console = admin_console.Console([options.config, *options.include], queue_speed) if options.admin else None
+            with ThreadingHTTPServer(('127.0.0.1', options.port), api_handler(settings, included, console)) as server:
                 print(f'API listening at http://127.0.0.1:{server.server_port}/v1/status', flush=True)
                 server.serve_forever()
     except KeyboardInterrupt:
