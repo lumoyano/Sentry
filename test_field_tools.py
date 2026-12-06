@@ -106,7 +106,7 @@ class QualityTest(unittest.TestCase):
             for count in (19, 20):
                 identifier = storage.begin_diagnostic(db, 'baseline', str(count), 900 + count, False)
                 storage.finish_diagnostic(db, identifier, 901 + count, {
-                    'configuration_id': 'profile', 'valid_baseline': True,
+                    'configuration_id': 'profile', 'valid_baseline': True, 'speed': None,
                     'summary': {'peer': {'paths': [{'route': route, 'state': 'usable', 'median_latency_ms': 10,
                                                     'stats_ms': {'p95': 20, 'count': count}}]}}
                 }, 2)
