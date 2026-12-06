@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS diagnostics (
     UNIQUE (kind, slot)
 );
 CREATE INDEX IF NOT EXISTS diagnostics_time ON diagnostics(started_at);
+CREATE INDEX IF NOT EXISTS speed_attempts_time ON diagnostics(started_at) WHERE run_speed=1;
 CREATE TABLE IF NOT EXISTS incidents (
     id INTEGER PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
     started_at REAL NOT NULL, ended_at REAL, opening TEXT NOT NULL, recovery TEXT,
@@ -79,10 +80,26 @@ def _report(incident):
             if 'mbps' in reading:
                 detail += f" ({reading['mbps']} Mbps)"
             lines.append(f"- {label}, {stage}, {evidence[stage]['at']} · {detail}")
+    confirms = [incident['opening']['confirmed'], incident['recovery']['confirmed']]
+    opening, recovery = (evidence.get('checks', {}) for evidence in confirms)
+    if opening or recovery:
+        times = [evidence.get('checks_at', evidence['at']) for evidence in confirms]
+        lines.extend(['', '## Checks alongside the confirming observations', '',
+                      f'Opening checks at {times[0]}. Recovery checks at {times[1]}.', '',
+                      '| Target | At opening | At recovery |', '| --- | --- | --- |'])
+        for name in dict.fromkeys([*opening, *recovery]):
+            readings = []
+            for checks in (opening, recovery):
+                check = checks.get(name)
+                detail = check['result'] if check else 'No sample'
+                if check and check.get('reason'):
+                    detail += f" ({check['reason']})"
+                readings.append(detail)
+            lines.append(f'| {name} | {readings[0]} | {readings[1]} |')
     return '\n'.join(lines) + '\n'
 
 
-def track(db, kind, target, at, reading, count_to_open, count_to_close):
+def track(db, kind, target, at, reading, count_to_open, count_to_close, context=None):
     opened = db.execute(
         'SELECT * FROM incidents WHERE kind=? AND target=? AND ended_at IS NULL', (kind, target),
     ).fetchone()
@@ -95,6 +112,9 @@ def track(db, kind, target, at, reading, count_to_open, count_to_close):
 
     candidate = db.execute('SELECT * FROM tracking WHERE kind=? AND target=?', (kind, target)).fetchone()
     evidence = {'at': utc(at), 'reading': reading}
+    if context is not None:
+        evidence['checks'] = context['checks']
+        evidence['checks_at'] = context['observed_at']
     count = candidate['count'] + 1 if candidate else 1
     first_at = candidate['first_at'] if candidate else at
     first_evidence = json.loads(candidate['first_evidence']) if candidate else evidence
@@ -122,8 +142,9 @@ def note_gap(db):
 def add_sample(db, at, payload, confirmations, recoveries):
     if payload['missed_rounds']:
         note_gap(db)
+    context = {'checks': payload['checks'], 'observed_at': utc(at)}
     for name, reading in payload['checks'].items():
-        track(db, 'unreachable', name, at, reading, confirmations, recoveries)
+        track(db, 'unreachable', name, at, reading, confirmations, recoveries, context)
     db.execute('INSERT INTO samples(observed_at,payload) VALUES (?,?)', (at, json.dumps(payload)))
 
 
@@ -146,11 +167,16 @@ def last_speed(db):
     return db.execute('SELECT MAX(started_at) FROM diagnostics WHERE run_speed=1').fetchone()[0]
 
 
+def speed_attempts_since(db, since):
+    return db.execute('SELECT count(*) FROM diagnostics WHERE run_speed=1 AND started_at>?', (since,)).fetchone()[0]
+
+
 def finish_diagnostic(db, diagnostic_id, at, payload, speed_confirmations):
     db.execute('UPDATE diagnostics SET completed_at=?, payload=? WHERE id=?',
                (at, json.dumps(payload), diagnostic_id))
     if payload['speed'] is not None:
-        track(db, 'slow_speed', 'speed_peer', at, payload['speed'], speed_confirmations, speed_confirmations)
+        track(db, 'slow_speed', 'speed_peer', at, payload['speed'], speed_confirmations, speed_confirmations,
+              payload.get('speed_context'))
 
 
 def prune(db, cutoff):

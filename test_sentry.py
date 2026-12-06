@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
 import config
+import insights
 import monitor
 import probes
 import storage
@@ -63,18 +64,70 @@ class IncidentsTest(unittest.TestCase):
             self.assertEqual((incident['kind'], incident['status'], incident['coverage']),
                              ('slow_speed', 'closed', 'periodic'))
 
+    def test_persisted_budget_counts_all_transfer_types_and_expires(self):
+        settings = {'speed': {'cooldown_s': 60, 'max_tests_per_day': 2}}
+        now = 100000
+        with closing(storage.connect(self.path)) as db, db:
+            storage.begin_diagnostic(db, 'baseline', 'first', now - 86399, True)
+            storage.begin_diagnostic(db, 'hourly', 'second', now - 100, True)
+            storage.begin_diagnostic(db, 'hourly', 'no-transfer', now - 10, False)
+        with closing(storage.connect(self.path)) as db:
+            last = storage.last_speed(db)
+            self.assertEqual(monitor.speed_block_reason(settings, db, now, last), 'speed_budget_exhausted')
+            self.assertIsNone(monitor.speed_block_reason(settings, db, now + 1, last))
+            self.assertEqual(monitor.speed_block_reason(settings, db, now - 80, last), 'speed_cooldown')
+
+    def test_summary_and_comparison_use_matching_observations_and_usable_baseline(self):
+        settings = {'interface': None, 'endpoints': [{'name': 'web'}], 'configuration_id': 'bench-a',
+                    'interval_s': 5, 'speed': {'bytes': 65536, 'timeout_s': 8}}
+        now = 2000
+        with closing(storage.connect(self.path)) as db, db:
+            for offset in range(1, 21):
+                storage.add_sample(db, now - offset, {'checks': {'web': probes.result('pass', latency_ms=offset)},
+                                                     'missed_rounds': 0, 'configuration_id': 'bench-a'}, 2, 2)
+            for offset, state, missed, bench in [(21, 'fail', 0, 'bench-a'), (22, 'skipped', 1, 'bench-a'),
+                                                  (23, 'unavailable', 0, 'bench-a'), (24, 'fail', 0, 'bench-b'),
+                                                  (301, 'fail', 0, 'bench-a')]:
+                storage.add_sample(db, now - offset, {'checks': {'web': probes.result(state)},
+                                                     'missed_rounds': missed, 'configuration_id': bench}, 2, 2)
+
+            def diagnostic(kind, slot, at, usable, bench, mbps):
+                identifier = storage.begin_diagnostic(db, kind, slot, at, True)
+                storage.finish_diagnostic(db, identifier, at + 1, {
+                    'speed': probes.result('pass', complete=True, bytes=65536, mbps=mbps),
+                    'valid_baseline': usable, 'configuration_id': bench,
+                    'summary': {'web': {'median_latency_ms': 7}},
+                }, 2)
+                return identifier
+
+            expected = diagnostic('baseline', 'usable', now - 100, True, 'bench-a', 20)
+            diagnostic('baseline', 'unusable', now - 90, False, 'bench-a', 30)
+            diagnostic('baseline', 'other-bench', now - 80, True, 'bench-b', 40)
+            diagnostic('triggered', 'speed', now - 50, False, 'bench-a', 15)
+            diagnostic('triggered', 'other-speed', now - 40, False, 'bench-b', 50)
+            summary = insights.recent_summary(db, now, settings)
+            comparison = insights.baseline_comparison(db, now, settings)
+        self.assertEqual((summary['rounds'], summary['missed_rounds']), (23, 1))
+        self.assertEqual(summary['targets']['web'], {'attempted': 21, 'passed': 20, 'failed': 1,
+                         'skipped': 1, 'unavailable': 1, 'latency_count': 20,
+                         'median_latency_ms': 10.5, 'p95_latency_ms': 19})
+        self.assertEqual(comparison['baseline']['id'], expected)
+        self.assertEqual(comparison['targets']['web']['delta_ms'], 3.5)
+        self.assertEqual(comparison['speed']['delta_mbps'], -5)
+
 
 class ScheduleTest(unittest.TestCase):
     def test_daily_then_hourly_then_triggered_with_shared_speed_cooldown(self):
-        settings = {'baseline_hour': 3, 'hourly_interval_s': 3600, 'hourly_speed': False,
-                    'speed': {'cooldown_s': 60}}
+        settings = {'baseline_hour': 3, 'hourly_interval_s': 3600, 'hourly_speed': False}
         at = datetime(2026, 12, 6, 3, 15).timestamp()
-        ready = list(monitor.diagnostic_candidates(settings, at, at - 60, False, True))
+        ready = list(monitor.diagnostic_candidates(settings, at, at - 10, None, True))
         self.assertEqual([item[0] for item in ready], ['baseline', 'hourly', 'triggered'])
-        self.assertEqual(ready[0][1:], ('2026-12-06', True))
-        cooling = list(monitor.diagnostic_candidates(settings, at, at - 30, True, False))
-        self.assertEqual(cooling, [ready[1]])
-        later = list(monitor.diagnostic_candidates(settings, at + 3600, None, False, False))
+        self.assertEqual(ready[0][1:], ('2026-12-06', None))
+        cooling = list(monitor.diagnostic_candidates(settings, at, at - 10, 'speed_cooldown', True))
+        self.assertEqual(cooling, [('baseline', '2026-12-06', 'speed_cooldown'), ready[1]])
+        self.assertEqual([item[0] for item in monitor.diagnostic_candidates(settings, at, at - 3600, None, False)],
+                         ['hourly'])
+        later = list(monitor.diagnostic_candidates(settings, at + 3600, at + 3590, None, False))
         self.assertEqual([item[0] for item in later], ['hourly'])
 
     def test_down_carrier_skips_bound_network_checks(self):
@@ -87,15 +140,16 @@ class ScheduleTest(unittest.TestCase):
         probe.assert_not_called()
 
     def test_daily_baseline_marks_degraded_attempt_and_keeps_medians(self):
-        rounds = [{'web': probes.result('pass', latency_ms=ms)} for ms in (20, 5, 10)]
-        settings = {'interface': None, 'speed': None}
-        with patch('monitor.round_checks', side_effect=rounds):
-            _, baseline = monitor.run_diagnostic(settings, None, 'baseline', False, [])
+        rounds = [(10 + i, {'web': probes.result('pass', latency_ms=ms)}) for i, ms in enumerate((20, 5, 10))]
+        settings = {'interface': None, 'speed': None, 'configuration_id': 'bench-a'}
+        with patch('probes.check') as probe:
+            _, baseline = monitor.run_diagnostic(settings, 'baseline', rounds, 'no_speed_peer', [])
+        probe.assert_not_called()
         self.assertTrue(baseline['valid_baseline'])
         self.assertEqual(baseline['summary']['web'], {'passed': 3, 'median_latency_ms': 10})
-        rounds[-1] = {'web': probes.result('fail', 'timeout')}
-        with patch('monitor.round_checks', side_effect=rounds):
-            _, baseline = monitor.run_diagnostic(settings, None, 'baseline', False, [])
+        self.assertEqual(baseline['sampled_at'], [storage.utc(at) for at, _ in rounds])
+        rounds[-1][1]['web'] = probes.result('fail', 'timeout')
+        _, baseline = monitor.run_diagnostic(settings, 'baseline', rounds, 'no_speed_peer', [])
         self.assertFalse(baseline['valid_baseline'])
 
 
@@ -108,7 +162,7 @@ class LiveLoopbackTest(unittest.TestCase):
                 if self.path == '/health.txt':
                     time.sleep(0.02)
                 body = b'x' * 65536 if self.path == '/speed.bin' else b'ok\n'
-                self.send_response(self.code)
+                self.send_response(self.code if self.path == '/health.txt' else 200)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -122,6 +176,7 @@ class LiveLoopbackTest(unittest.TestCase):
             path.write_text(f'interval_s = 1\nprobe_timeout_s = 0.5\nbaseline_hour = {(datetime.now().hour + 1) % 24}\n'
                             f'latency_threshold_ms = 5\n[[endpoints]]\nname="web"\nrole="service"\n'
                             f'url="{base}/health.txt"\nexpected_body="ok"\n'
+                            f'[[endpoints]]\nname="control"\nrole="gateway"\nurl="{base}/control"\n'
                             f'[speed]\nurl="{base}/speed.bin"\nbytes=65536\nmin_mbps=0.01\n',
                             encoding='utf-8')
             settings = config.load(path)
@@ -164,14 +219,18 @@ class LiveLoopbackTest(unittest.TestCase):
                     diagnostics = wait_for('diagnostics', lambda data: any(item['kind'] == 'triggered' and item['measurements']
                                                                           for item in data['diagnostics']))
                     triggered = next(item['measurements'] for item in diagnostics['diagnostics'] if item['kind'] == 'triggered')
-                    self.assertEqual(triggered['trigger_endpoints'], ['web'])
+                    self.assertIn('web', triggered['trigger_endpoints'])
                     speed = triggered['speed']
                     self.assertEqual((speed['result'], speed['bytes']), ('pass', 65536))
                     Demo.code = 503
                     wait_for('incidents', lambda data: data['incidents'] and data['incidents'][0]['status'] == 'open')
                     Demo.code = 200
                     closed = wait_for('incidents', lambda data: data['incidents'][0]['status'] == 'closed')
-                    self.assertIn(b'## Evidence', fetch(f"incidents/{closed['incidents'][0]['id']}/report"))
+                    report = fetch(f"incidents/{closed['incidents'][0]['id']}/report")
+                    self.assertIn(b'| web | fail (unexpected_status) | pass |', report)
+                    self.assertIn(b'| control | pass | pass |', report)
+                    self.assertGreaterEqual(json.loads(fetch('summary'))['targets']['web']['failed'], 2)
+                    self.assertIsNone(json.loads(fetch('baseline-comparison'))['baseline'])
                     wait_for('diagnostics', lambda data: any(item['kind'] == 'hourly' and item['completed_at']
                                                               for item in data['diagnostics']))
                     with self.assertRaises(HTTPError) as error:

@@ -40,5 +40,6 @@ expected_body = "ok"
 # bytes = 2097152
 # timeout_s = 8
 # min_mbps = 10
-# cooldown_s = 60
+# cooldown_s = 300
+# max_tests_per_day = 12 # Shared rolling 24-hour cap, including hourly and daily tests.
 # confirmations = 2

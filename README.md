@@ -7,17 +7,17 @@ A Raspberry Pi 5 monitor with a read-only test API. The collector records endpoi
 | When | What Sentry does |
 | --- | --- |
 | Every 5 seconds | Check Ethernet carrier, when configured, then reach the configured gateway, uplink, and services. Record result, latency, and any failed or skipped checks. A successful check above the configured latency threshold can trigger a speed measurement. |
-| Once per hour | Take three additional rounds and record the pass count and median latency per endpoint. An hourly speed measurement is opt-in. The first hourly round may run at startup in the current hourly slot. |
-| Once a day | During the configured hour in the Pi’s local time, take three rounds and measure download speed if a peer is configured. A baseline is usable when all three rounds pass and the configured speed measurement passes. Failed attempts remain visible. The default window is 03:00–03:59 local time. |
+| Once per hour | Summarize three consecutive regular rounds. This adds no endpoint probes. An hourly speed measurement is opt-in. |
+| Once a day | During the configured hour in the Pi’s local time, summarize three consecutive regular rounds from that hour. The default window is 03:00–03:59 local time. Record an optional speed measurement when the shared budget permits it. A baseline with three passing rounds and no speed measurement is usable for latency. If an attempted speed measurement fails, the baseline stays visible as unusable. |
 
-The default latency trigger is 250 ms. A speed measurement downloads up to 2 MiB by default from an explicitly configured HTTP peer, with an eight-second deadline and at least 60 seconds between tests by default. It reports download goodput to that peer. A low reading flags the status immediately. A pending or open speed incident gets follow-up measurements even if endpoint latency returns to normal. Deep diagnostics run alongside the five-second checks, and only one diagnostic runs at a time. Raw rounds and non-baseline diagnostics are retained for about seven days by default. Baselines and incident reports are retained.
+Sentry only contacts configured targets. The default latency trigger is 250 ms. Speed measurements are opt-in. Each reads up to 2 MiB by default from the configured HTTP peer, with an eight-second deadline. Triggered, hourly, and baseline speed tests share a five-minute default cooldown and a maximum of 12 attempts in any 24 hours, including interrupted attempts. At default settings that allows up to 24 MiB of measured payload per day, plus protocol overhead. `/v1/status` shows the budget when a speed peer is enabled. A pending or open speed incident gets follow-up measurements when the budget allows, even if endpoint latency returns to normal. Raw rounds and non-baseline diagnostics are retained for about seven days by default. Baselines and incident reports are retained.
 
-The default is two consecutive failed checks to open an incident and two passes to close it. Low speed requires two separate below-threshold measurements. Failed, skipped, and unavailable checks have distinct states. Reports use the first observation in each confirmed transition and record the confirming evidence. The reported window can include gaps. Coverage is marked incomplete when an open incident crosses a collector restart or missed observations. Speed incidents are based on periodic measurements.
+The default is two consecutive failed checks to open an incident and two passes to close it. Low speed requires two separate below-threshold measurements. Failed, skipped, and unavailable checks have distinct states. Reports use the first observation in each confirmed transition and capture the other targets alongside the confirming evidence, even after raw history expires. The reported window can include gaps. Coverage is marked incomplete when an open incident crosses a collector restart or missed observations. Speed incidents use periodic measurements and display the time of the accompanying endpoint checks. Earlier stored reports remain available in their original format.
 
 ## Set up on the Pi
 
 1. Copy `config.example.toml` to `config.toml`. Replace the example IPv4 addresses and configure only the targets you have set up. Set `interface` to the verified Ethernet interface. Confirm gateway ping stays reliable when the bench is healthy. Leave `uplink` unconfigured until there is a verified target on the other side of the router's WAN.
-2. On the spare PC, put `ok` in a disposable `health.txt` file. From its directory run `python -m http.server 8081 --bind <spare-pc-ethernet-ip>` with the actual address. For a second service or speed peer, use a separate process on `8082`. If testing speed, put a `speed.bin` file at least as large as your configured byte count in the second process's directory and enable `[speed]` in the config. Keep the speed peer running during an outage of the first service.
+2. On the spare PC, put `ok` in a disposable `health.txt` file. From its directory run `python -m http.server 8081 --bind <spare-pc-ethernet-ip>` with the actual address. For a second service or speed peer, use a separate process on `8082`. If testing speed, put a `speed.bin` file of exactly the configured byte count in the second process's directory and enable `[speed]` in the config. Keep the speed peer running during an outage of the first service.
 3. Use Python 3.11 or newer. From the Sentry directory start each process in its own terminal.
 
 ```sh
@@ -25,7 +25,7 @@ python3 monitor.py collect
 python3 monitor.py serve
 ```
 
-The collector is the only writer. Keep `config.toml` and `.state/` private and use a local disk. On the daily PC, forward the Pi’s loopback API over regular Wi-Fi with `ssh -N -L 8765:127.0.0.1:8765 <pi-user>@<pi-wifi-ip>` using the actual username and address.
+The collector is the only writer. Keep `config.toml` and `.state/` private and use a local disk. With the Pi’s Ethernet connected to the travel router, keep its Wi-Fi on the regular LAN for SSH. Use distinct IPv4 subnets for the two networks. On the daily PC, forward the Pi’s loopback API over Wi-Fi with `ssh -N -L 8765:127.0.0.1:8765 <pi-user>@<pi-wifi-ip>` using the actual username and address.
 
 ## Test with the API
 
@@ -33,15 +33,18 @@ The collector is the only writer. Keep `config.toml` and `.state/` private and u
 | --- | --- |
 | `/v1/status` | `normal`, `flag`, or `stale`, the latest round and speed measurement, and gateway, uplink, and service results. At the default cadence, data becomes stale after 15 seconds. |
 | `/v1/samples` | Recent timestamped rounds with per-target state, latency, reason, slow endpoints, and missed-round count. |
+| `/v1/summary` | The last five minutes per target, including passes, attempts, failures, skips, unavailable results, median and 95th-percentile latency, and recorded missed rounds. Latency statistics use successful measurements. |
 | `/v1/diagnostics` | Triggered, hourly, and baseline test results. A record without a completion timestamp was started but has not produced a result. |
 | `/v1/baselines` | Daily baseline attempts and whether they are usable. |
+| `/v1/baseline-comparison` | Recent five-minute median latency versus the latest usable morning baseline. If comparable data exists, also compare the most recent completed non-baseline download in the last 24 hours. Missing comparisons have `null` deltas. |
 | `/v1/incidents` | Open and closed incidents with IDs, start and end, evidence, and coverage. |
 | `/v1/incidents/1/report` | Markdown report for closed incident `1`. Use the actual ID from `/v1/incidents`. |
 
 ```sh
 curl http://127.0.0.1:8765/v1/status
-curl 'http://127.0.0.1:8765/v1/samples?limit=5'
+curl http://127.0.0.1:8765/v1/summary
+curl http://127.0.0.1:8765/v1/baseline-comparison
 curl http://127.0.0.1:8765/v1/incidents
 ```
 
-List endpoints accept `limit` from 1 to 120. Verify an Ethernet cut with the Pi powered and Wi-Fi connected, then repeat by stopping only the first HTTP service. Check that the Wi-Fi SSH session stays available and that each fault opens and closes its corresponding incident. The collector and API test suite runs with `python -m unittest -v` and uses disposable local loopback services.
+List endpoints accept `limit` from 1 to 120. Historical comparison records from this version are matched to the configured interface, endpoints, and speed payload. Existing observations without configuration metadata are assumed to belong to the same bench. If you repurpose an older database for different targets, start a fresh database for comparisons. Verify an Ethernet cut with the Pi powered and Wi-Fi connected, then repeat by stopping only the first HTTP service. Check that the Wi-Fi SSH session stays available and that each fault opens and closes its corresponding incident. The collector and API test suite runs with `python -m unittest -v` and uses disposable local loopback services.

@@ -1,0 +1,99 @@
+"""Read-only views derived from observations already saved in SQLite."""
+
+import json
+from math import ceil
+from statistics import median
+
+from storage import utc
+
+
+WINDOW_S = 300
+SPEED_WINDOW_S = 86400
+SAME_CONFIGURATION = "coalesce(json_extract(payload, '$.configuration_id'), ?)=?"
+
+
+def recent_summary(db, now, settings):
+    start = now - WINDOW_S
+    configuration_id = settings['configuration_id']
+    rows = db.execute(
+        'SELECT observed_at,payload FROM samples WHERE observed_at>? AND observed_at<=? AND ' + SAME_CONFIGURATION +
+        ' ORDER BY observed_at DESC,id DESC LIMIT 360', (start, now, configuration_id, configuration_id),
+    ).fetchall()
+    names = [endpoint['name'] for endpoint in settings['endpoints']]
+    if settings['interface']:
+        names.insert(0, 'ethernet')
+    checks = {name: [] for name in names}
+    missed = 0
+    for row in rows:
+        sample = json.loads(row['payload'])
+        missed += sample['missed_rounds']
+        for name in checks.keys() & sample['checks'].keys():
+            checks[name].append(sample['checks'][name])
+
+    targets = {}
+    for name, readings in checks.items():
+        passed = sum(reading['result'] == 'pass' for reading in readings)
+        failed = sum(reading['result'] == 'fail' for reading in readings)
+        latencies = sorted(reading['latency_ms'] for reading in readings
+                           if reading['result'] == 'pass' and reading['latency_ms'] is not None)
+        targets[name] = {
+            'attempted': passed + failed, 'passed': passed, 'failed': failed,
+            'skipped': sum(reading['result'] == 'skipped' for reading in readings),
+            'unavailable': sum(reading['result'] == 'unavailable' for reading in readings),
+            'latency_count': len(latencies),
+            'median_latency_ms': round(median(latencies), 2) if latencies else None,
+            'p95_latency_ms': latencies[ceil(len(latencies) * 0.95) - 1] if latencies else None,
+        }
+    return {'window_s': WINDOW_S, 'from': utc(start), 'through': utc(now), 'rounds': len(rows),
+            'latest_at': utc(rows[0]['observed_at']) if rows else None,
+            'stale': not rows or now - rows[0]['observed_at'] >= settings['interval_s'] * 3,
+            'missed_rounds': missed, 'targets': targets}
+
+
+def _recent_speed(db, now, speed, configuration_id):
+    if speed is None:
+        return None
+    row = db.execute(
+        "SELECT completed_at,payload FROM diagnostics WHERE run_speed=1 AND kind!='baseline' "
+        'AND started_at>? AND completed_at>? AND completed_at<=? '
+        "AND json_extract(payload, '$.speed.complete')=1 AND json_extract(payload, '$.speed.bytes')=? AND " +
+        SAME_CONFIGURATION + ' ORDER BY completed_at DESC,id DESC LIMIT 1',
+        (now - SPEED_WINDOW_S - speed['timeout_s'], now - SPEED_WINDOW_S, now, speed['bytes'], configuration_id, configuration_id),
+    ).fetchone()
+    if row:
+        return {'observed_at': utc(row['completed_at']), **json.loads(row['payload'])['speed']}
+    return None
+
+
+def baseline_comparison(db, now, settings):
+    recent = recent_summary(db, now, settings)
+    configuration_id = settings['configuration_id']
+    row = db.execute(
+        "SELECT id,completed_at,payload FROM diagnostics WHERE kind='baseline' AND completed_at<=? "
+        "AND json_extract(payload, '$.valid_baseline')=1 AND " + SAME_CONFIGURATION +
+        ' ORDER BY completed_at DESC,id DESC LIMIT 1', (now, configuration_id, configuration_id),
+    ).fetchone()
+    speed = settings['speed']
+    recent_speed = _recent_speed(db, now, speed, configuration_id)
+    baseline = json.loads(row['payload']) if row else {}
+    targets = {}
+    for name, reading in recent['targets'].items():
+        current = reading['median_latency_ms']
+        previous = baseline.get('summary', {}).get(name, {}).get('median_latency_ms')
+        targets[name] = {'recent_median_ms': current, 'baseline_median_ms': previous,
+                         'delta_ms': _difference(current, previous)}
+    baseline_speed = baseline.get('speed') or {}
+    baseline_mbps = None
+    if speed and baseline_speed.get('complete') and baseline_speed['bytes'] == speed['bytes']:
+        baseline_mbps = baseline_speed['mbps']
+    return {
+        'baseline': {'id': row['id'], 'completed_at': utc(row['completed_at'])} if row else None,
+        'recent': {'window_s': WINDOW_S, 'latest_at': recent['latest_at'], 'stale': recent['stale']},
+        'targets': targets,
+        'speed': {'window_s': SPEED_WINDOW_S, 'recent': recent_speed, 'baseline_mbps': baseline_mbps,
+                  'delta_mbps': _difference(recent_speed['mbps'] if recent_speed else None, baseline_mbps)},
+    }
+
+
+def _difference(current, baseline):
+    return round(current - baseline, 2) if current is not None and baseline is not None else None

@@ -1,6 +1,8 @@
 """Load and validate the operator's TOML configuration."""
 
+import hashlib
 import ipaddress
+import json
 import re
 import tomllib
 from urllib.parse import urlsplit
@@ -68,20 +70,25 @@ def load(path):
     interval = _number(raw, 'interval_s', 5, 1, 60, (int,))
     speed = raw.get('speed')
     if speed is not None:
-        if not isinstance(speed, dict) or set(speed) - {'url', 'bytes', 'timeout_s', 'min_mbps', 'cooldown_s', 'confirmations'}:
+        if not isinstance(speed, dict) or set(speed) - {'url', 'bytes', 'timeout_s', 'min_mbps', 'cooldown_s', 'confirmations', 'max_tests_per_day'}:
             raise ValueError('Invalid speed settings')
         _validate_url(speed.get('url'))
         speed = {
             'url': speed['url'], 'bytes': _number(speed, 'bytes', 2 * 1024**2, 64 * 1024, 4 * 1024**2, (int,)),
             'timeout_s': _number(speed, 'timeout_s', 8, 1, 30, (int, float)),
             'min_mbps': _number(speed, 'min_mbps', 10, 0.01, 10000, (int, float)),
-            'cooldown_s': _number(speed, 'cooldown_s', 60, 30, 3600, (int,)),
+            'cooldown_s': _number(speed, 'cooldown_s', 300, 30, 3600, (int,)),
+            'max_tests_per_day': _number(speed, 'max_tests_per_day', 12, 1, 24, (int,)),
             'confirmations': _number(speed, 'confirmations', 2, 2, 10, (int,)),
         }
     if raw.get('hourly_speed') and speed is None:
         raise ValueError('hourly_speed requires a speed peer')
+    measurement_setup = {'interface': interface, 'endpoints': sorted(endpoints, key=lambda endpoint: endpoint['name']),
+                         'speed': {'url': speed['url'], 'bytes': speed['bytes']} if speed else None}
+    configuration_id = hashlib.sha256(json.dumps(measurement_setup, sort_keys=True).encode()).hexdigest()
     return {
         'database': (path.parent / database).resolve(), 'interface': interface, 'endpoints': endpoints,
+        'configuration_id': configuration_id,
         'interval_s': interval, 'probe_timeout_s': _number(raw, 'probe_timeout_s', 1, 0.05, min(interval, 5), (int, float)),
         'latency_threshold_ms': _number(raw, 'latency_threshold_ms', 250, 1, 60000, (int, float)),
         'failure_confirmations': _number(raw, 'failure_confirmations', 2, 1, 10, (int,)),
