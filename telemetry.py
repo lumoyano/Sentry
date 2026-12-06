@@ -51,11 +51,15 @@ def _command(*args):
         return ''
 
 
-def _ip_json(*args):
+def _ip_json(*args, missing=()):
+    output = _command('ip', '-j', '-4', *args)
+    if not output:
+        return missing
     try:
-        return json.loads(_command('ip', '-j', '-4', *args) or '[]')
+        rows = json.loads(output)
+        return rows if isinstance(rows, list) else missing
     except json.JSONDecodeError:
-        return []
+        return missing
 
 
 def _ipv4_records(interface):
@@ -99,6 +103,10 @@ def neighbors(interface):
     rows = _ip_json('neigh', 'show', 'dev', interface)
     return [{'ipv4': row['dst'], 'state': row.get('state', [])} for row in rows
             if 'dst' in row and row.get('lladdr') and not {'FAILED', 'INCOMPLETE'}.intersection(row.get('state', []))][:64]
+
+
+def ipv4_neighbor_rows(interface, address):
+    return _ip_json('neigh', 'show', 'to', address, 'dev', interface, missing=None)
 
 
 class RouteInspector:

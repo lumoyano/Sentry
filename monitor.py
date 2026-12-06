@@ -561,18 +561,24 @@ def main():
     subcommands.add_parser('collect')
     subcommands.add_parser('request-speed')
     subcommands.add_parser('admin-token', help='show the local console token at the terminal')
-    check = subcommands.add_parser('network-check', help='check one destination on a selected interface')
+    check = subcommands.add_parser('network-check', help='check link expectations or one destination on a selected interface')
     check.add_argument('--tcp-port', type=int, help='check one TCP port on a bare host instead of ping')
+    check.add_argument('--expect-subnet', help='expected assigned IPv4 subnet in CIDR notation')
+    check.add_argument('--expect-gateway', help='expected IPv4 default gateway')
+    check.add_argument('--expect-vlan', type=int, help='expected LLDP-advertised port VLAN ID')
+    check.add_argument('--expect-http-status', type=int, help='expected HTTP status for the URL, default 200')
+    check.add_argument('target', nargs='?', help='IPv4 address, DNS name, or HTTP/HTTPS URL')
     trace = subcommands.add_parser('trace-path', help='actively trace one destination on a selected interface')
+    trace.add_argument('target', help='IPv4 address or DNS name')
     for command in (check, trace):
         command.add_argument('--interface', required=True, help='Linux interface, for example eth0')
         command.add_argument('--dns-server', help='use this IPv4 DNS server on the selected interface')
         command.add_argument('--json', action='store_true', help='print the machine-readable report')
-        command.add_argument('target', help='IPv4 address or DNS name' if command is trace else
-                             'IPv4 address, DNS name, or HTTP/HTTPS URL')
     wifi = subcommands.add_parser('wifi-survey', help='show Wi-Fi association and nearby access points as JSON')
     wifi.add_argument('--refresh', action='store_true', help='request a fresh Wi-Fi scan')
     devices = subcommands.add_parser('local-devices', help='show current IPv4 neighbors without probing them')
+    neighbor = subcommands.add_parser('observe-neighbor', help='read the cached MAC for one IPv4 address as JSON')
+    neighbor.add_argument('target', help='IPv4 address to look up in the local cache')
     dns = subcommands.add_parser('compare-dns', help='query exactly two named IPv4 resolvers on one interface')
     dns.add_argument('name', help='DNS name to look up')
     dns.add_argument('servers', nargs=2, metavar='SERVER', help='IPv4 DNS servers')
@@ -580,9 +586,9 @@ def main():
     throughput.add_argument('target', help='on-link IPv4 iperf3 peer')
     throughput.add_argument('--port', type=int, default=5201)
     throughput.add_argument('--download', action='store_true', help='reverse the transfer direction')
-    for command in (wifi, devices, dns, throughput):
+    for command in (wifi, devices, neighbor, dns, throughput):
         command.add_argument('--interface', required=True)
-    compare = subcommands.add_parser('compare-snapshots', help='compare two saved JSON checks or neighbor lists')
+    compare = subcommands.add_parser('compare-snapshots', help='compare two saved JSON checks or neighbor observations')
     compare.add_argument('before', type=Path)
     compare.add_argument('after', type=Path)
     baseline = subcommands.add_parser('request-baseline')
@@ -596,12 +602,14 @@ def main():
     options = parser.parse_args()
     try:
         if options.command in ('network-check', 'trace-path'):
+            expect = {key: value for key, value in vars(options).items() if key.startswith('expect_')}
             report = network_check.run(options.interface, options.target, port=getattr(options, 'tcp_port', None),
-                                       dns_server=options.dns_server, trace=options.command == 'trace-path')
+                                       dns_server=options.dns_server, trace=options.command == 'trace-path', **expect)
             print(network_check.render(report, as_json=options.json))
             return
         field_commands = {
             'wifi-survey': field_tools.wifi_survey, 'local-devices': field_tools.local_devices,
+            'observe-neighbor': field_tools.observe_neighbor,
             'compare-dns': field_tools.compare_dns, 'lan-throughput': field_tools.throughput,
             'compare-snapshots': field_tools.compare_snapshots,
         }

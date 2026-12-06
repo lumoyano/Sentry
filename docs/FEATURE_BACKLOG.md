@@ -12,9 +12,9 @@ Sentry monitors configured targets. Its field tools run on demand against a chos
 | F06 | Hold | Keep the one-shot trace. Revisit path MTU or repeated traces for a concrete VPN, tunnel, or intermittent routing case. |
 | F07 | Implemented | On-demand, bounded TCP `iperf3` upload or download to one on-link peer. Hold UDP testing until a use case needs it. |
 | F08 | Implemented | Current Wi-Fi association and driver counters when available, plus cached access points and an explicit refresh. Hold roaming timelines and capture hardware. |
-| F09 | Discard management access | Retain passive LLDP switch, port, and advertised VLAN fields. Device logins, credential storage, and control interfaces are out of scope. |
+| F09 | Implemented in field scope | Compare an expected subnet, gateway, advertised port VLAN, or HTTP status against one check. Keep passive LLDP for switch and port identification. |
 | F10 | Hold | Keep reporting OS-assigned settings. Park static and VLAN profile switching. Managed access and 802.1X credential workflows are out of scope. |
-| F11 | Adapted | Compare two saved neighbor snapshots from one interface. Additions and removals describe the cache. Automated inventory, device tracking, and conflict or DHCP anomaly detection are out of scope. |
+| F11 | Implemented in field scope | Capture and compare two cached MAC observations for one IPv4 address and interface. A change is evidence to investigate. A missing or ambiguous observation yields `unknown`. |
 | F12 | Adapted | Show a one-shot list of locally observed IPv4 neighbors. Discard the site asset map and maintained inventory. |
 | F13 | Discard | Mirror-port capture and per-device application attribution would shift Sentry into managed network surveillance. |
 | F14 | Discard network-wide scope | Keep targeted DNS checks. Drop network-wide ingestion and anomaly detection. |

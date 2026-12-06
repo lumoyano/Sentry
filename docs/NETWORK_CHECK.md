@@ -17,6 +17,15 @@ The report includes the interface, carrier, IPv4 prefixes, gateway, DNS servers 
 
 For wired connections Network Check reads LLDP advertisements already received by NetworkManager. An advertisement can include a switch or chassis ID, port ID, and advertised port VLAN ID (PVID). An empty neighbor list is reported as unknown. It can occur when the adjacent device sends no advertisement or the connection profile has LLDP reception disabled. When testing a managed switch, enable LLDP transmission on the test port and `connection.lldp=enable-rx` in the Pi's intended NetworkManager profile. Allow time for an advertisement after the link comes up. Network Check itself only reads the cached advertisements. [NetworkManager settings](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/nm-settings-nmcli.html) · [Cisco LLDP fields](https://www.cisco.com/c/en/us/support/docs/smb/switches/cisco-250-series-smart-switches/smb5488-manage-the-link-layer-discovery-protocol-lldp-neighbor-infor.html)
 
+### Check an expected connection and service
+
+```sh
+python3 monitor.py network-check --interface eth0 --expect-subnet 192.0.2.0/24 --expect-gateway 192.0.2.1 --expect-vlan 20
+python3 monitor.py network-check --interface eth0 --expect-http-status 204 http://192.0.2.20:8081/health
+```
+
+Expectations show `match`, `mismatch`, or `unknown` in text and JSON. The subnet check compares assigned network prefixes, including their lengths. The gateway check compares the interface's IPv4 default gateway. The VLAN check compares advertised LLDP PVIDs. Missing or conflicting advertisements yield `unknown`. When a request never reaches HTTP, the status expectation is `unknown` and the preceding checks show where it stopped. Omit the destination for a read-only link expectation check. Use a URL to check service access. Its default HTTP expectation is 200, and `--expect-http-status` lets you choose another response.
+
 ### Trace toward a WAN destination
 
 ```sh
@@ -43,6 +52,17 @@ python3 monitor.py compare-snapshots neighbors-before.json neighbors-after.json
 The Wi-Fi survey shows the current association and cached access points with signal, channel, frequency, and security. Driver counters include transmit retries, transmit failures, and beacon loss when available. Missing counters are `null`. A refresh explicitly asks NetworkManager for a scan and can briefly compete with management traffic on the same radio. [NetworkManager Wi-Fi commands](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/nmcli.html)
 
 `local-devices` reads the current IPv4 neighbor cache. Entries are partial and may be stale. Comparing snapshots shows which IPv4 addresses appeared or disappeared from that cache. Use `network-check --json` to save a named before/after pair for a link or service, then use the same `compare-snapshots` command to see changed fields. Files belong to the operator and can be discarded after use.
+
+### Investigate a possible address conflict
+
+```sh
+python3 monitor.py observe-neighbor --interface eth0 192.0.2.20 > neighbor-before.json
+# Repeat after the symptom or after the next normal interaction with the device.
+python3 monitor.py observe-neighbor --interface eth0 192.0.2.20 > neighbor-after.json
+python3 monitor.py compare-snapshots neighbor-before.json neighbor-after.json
+```
+
+Each capture reads one IPv4 address from the selected interface's existing kernel neighbor cache. It sends no probes. The comparison requires the same address and interface and shows `changed`, `unchanged`, or `unknown` with both MAC observations and cache states. A changed MAC is a clue to investigate. Device replacement, failover, and cached entries can also explain it. Missing, failed, or ambiguous observations stay `unknown`. The two JSON files hold the evidence locally.
 
 ### Compare DNS and measure a local link
 

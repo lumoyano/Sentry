@@ -77,6 +77,33 @@ class FieldToolsTest(unittest.TestCase):
         self.assertEqual(list(comparison['changes']), ['check.http'])
         self.assertEqual(comparison['changes']['check.http']['after']['http_status'], 503)
 
+    def test_observe_only_named_ipv4_and_distinguish_missing_cache_data(self):
+        ip = '192.0.2.5'
+        rows = [{'dst': ip, 'lladdr': 'AA:BB:CC:DD:EE:FF', 'state': ['STALE']},
+                {'dst': '192.0.2.6', 'lladdr': '00:11:22:33:44:55', 'state': ['REACHABLE']}]
+        with patch('telemetry._ip_json', side_effect=[rows, [{'dst': ip, 'state': ['FAILED']}], [], None]) as cache:
+            results = [field_tools.observe_neighbor('eth0', ip) for _ in range(4)]
+        cache.assert_called_with('neigh', 'show', 'to', ip, 'dev', 'eth0', missing=None)
+        self.assertEqual(results[0]['entries'], [{'mac': 'aa:bb:cc:dd:ee:ff', 'cache_states': ['STALE']}])
+        self.assertEqual([item['state'] for item in results], ['observed', 'unresolved', 'not_cached', 'unavailable'])
+
+    def test_compare_requires_same_ip_and_interface_and_handles_missing_mac(self):
+        with TemporaryDirectory() as scratch:
+            before, after = [Path(scratch) / name for name in ('before.json', 'after.json')]
+            record = {'schema_version': 1, 'kind': 'neighbor_observation', 'state': 'observed',
+                      'observed_at': '2026-01-01T00:00:00Z', 'interface': 'eth0', 'target': '192.0.2.5',
+                      'entries': [{'mac': '00:11:22:33:44:55'}]}
+            before.write_text(json.dumps(record), encoding='utf-8')
+            for update, expected in (({}, 'unchanged'), ({'entries': [{'mac': 'aa:bb:cc:dd:ee:ff'}]}, 'changed'),
+                                     ({'entries': [], 'state': 'not_cached'}, 'unknown')):
+                after.write_text(json.dumps({**record, **update}), encoding='utf-8')
+                changes = field_tools.compare_snapshots(before, after)['changes']
+                self.assertEqual(changes['mac']['status'], expected)
+            for update in ({'target': '192.0.2.6'}, {'interface': 'wlan0'}):
+                after.write_text(json.dumps({**record, **update}), encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    field_tools.compare_snapshots(before, after)
+
 
 class QualityTest(unittest.TestCase):
     def test_loss_and_variation_keep_paths_and_gaps_separate(self):

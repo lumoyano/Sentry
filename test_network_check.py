@@ -53,7 +53,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(report['checks']['tcp']['result'], 'skipped')
 
     def test_verified_tcp_and_failed_tls_are_reported_separately(self):
-        def fail_tls(*args, stages):
+        def fail_tls(*args, stages, expected_status):
             stages['tcp'] = result('pass', latency_ms=3)
             return result('fail', 'certificate_invalid')
 
@@ -65,6 +65,30 @@ class CheckTest(unittest.TestCase):
         encoded = network_check.render(report, as_json=True)
         self.assertNotIn('secret', encoded)
         self.assertEqual(json.loads(encoded), report)
+
+    def test_link_expectations_can_run_without_a_target_or_any_probes(self):
+        self.link.update(gateway_ipv4=self.resolver, lldp={'neighbors': [{'advertised_pvid': 20}]})
+        with patch.object(network_check, '_check_target') as probe:
+            report = network_check.run(self.interface, expect_subnet='192.0.2.0/24',
+                                       expect_gateway='192.0.2.254', expect_vlan=20)
+        probe.assert_not_called()
+        self.routes.lookup.assert_not_called()
+        self.assertEqual({key: item['status'] for key, item in report['expectations'].items()},
+                         {'subnet': 'match', 'gateway': 'mismatch', 'advertised_pvid': 'match'})
+
+    def test_prefix_length_mismatch_and_conflicting_vlan_advertisements(self):
+        self.link['lldp'] = {'neighbors': [{'advertised_pvid': 20}, {'advertised_pvid': 30}]}
+        report = network_check.run(self.interface, expect_subnet='192.0.0.0/16', expect_vlan=20)
+        self.assertEqual(report['expectations']['subnet']['status'], 'mismatch')
+        self.assertEqual(report['expectations']['advertised_pvid']['status'], 'unknown')
+        self.assertEqual(report['expectations']['advertised_pvid']['observed'], [20, 30])
+
+    def test_link_down_and_missing_http_observation_are_unknown(self):
+        self.link['carrier'] = result('fail', 'carrier_down')
+        report = network_check.run(self.interface, f'http://{self.address}/health',
+                                   expect_subnet='192.0.2.0/24', expect_http_status=204)
+        self.assertEqual([item['status'] for item in report['expectations'].values()], ['unknown', 'unknown'])
+        self.assertEqual(report['checks']['http']['reason'], 'carrier_not_ready')
 
     def test_real_http_denial_and_service_refusal(self):
         class Denied(BaseHTTPRequestHandler):
@@ -78,11 +102,12 @@ class CheckTest(unittest.TestCase):
             worker = threading.Thread(target=server.handle_request, daemon=True)
             worker.start()
             with patch.object(network_check.probes, '_bind'):
-                report = network_check.run(self.interface, url)
+                report = network_check.run(self.interface, url, expect_http_status=403)
             worker.join(3)
         self.assertEqual(report['checks']['tcp']['result'], 'pass')
         self.assertEqual(report['checks']['http']['http_status'], 403)
-        self.assertEqual(report['checks']['http']['result'], 'fail')
+        self.assertEqual(report['checks']['http']['result'], 'pass')
+        self.assertEqual(report['expectations']['http_status']['status'], 'match')
         with patch.object(network_check.probes, '_bind'):
             stopped = network_check.run(self.interface, url)
         self.assertEqual(stopped['checks']['tcp']['result'], 'fail')

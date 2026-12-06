@@ -66,6 +66,28 @@ def local_devices(interface):
                    devices=telemetry.neighbors(interface) if carrier['result'] == 'pass' else [])
 
 
+def observe_neighbor(interface, target):
+    network_check._interface_files(interface)
+    address = str(ipaddress.IPv4Address(target))
+    carrier = probes.carrier(interface)
+    rows = telemetry.ipv4_neighbor_rows(interface, address) if carrier['result'] == 'pass' else None
+    entries = []
+    state = 'unavailable' if rows is None else 'not_cached'
+    for row in rows or []:
+        if row.get('dst') != address:
+            continue
+        states = row.get('state', [])
+        mac = row.get('lladdr', '').lower()
+        usable = bool(re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', mac))
+        if not usable or {'INCOMPLETE', 'FAILED'}.intersection(states):
+            mac = None
+        entries.append({'mac': mac, 'cache_states': states})
+    if entries:
+        state = 'observed' if any(entry['mac'] for entry in entries) else 'unresolved'
+    return _report('neighbor_observation', interface, target=address, carrier=carrier, state=state,
+                   source='kernel_ipv4_neighbor_cache', entries=entries)
+
+
 def compare_dns(interface, name, servers):
     network_check._interface_files(interface)
     config._validate_host(name, None, require_dns=False)
@@ -135,11 +157,16 @@ def _comparable(path):
     if report.get('kind') == 'local_devices':
         data = {'devices': sorted({entry['ipv4'] for entry in report['devices']})}
         return report, 'local_devices', data
+    if report.get('kind') == 'neighbor_observation':
+        macs = sorted({entry['mac'] for entry in report['entries'] if entry['mac']})
+        return report, 'neighbor_observation', {'macs': macs}
     if 'kind' in report or not {'checks', 'link', 'target', 'mode'}.issubset(report):
-        raise ValueError('Use a Network Check or local-devices snapshot')
+        raise ValueError('Use a Network Check, local-devices, or observe-neighbor snapshot')
     fields = ('carrier', 'addresses', 'gateway_ipv4', 'dns_servers', 'speed_mbps', 'duplex', 'lldp')
     data = {key: report['link'].get(key) for key in fields}
     data['route'] = report.get('route')
+    if 'expectations' in report:
+        data['expectations'] = report['expectations']
     data.update({f'check.{name}': value for name, value in report['checks'].items()
                  if value.get('reason') != 'not_requested'})
     return report, report['mode'], data
@@ -151,14 +178,22 @@ def compare_snapshots(before, after):
         right, right_kind, right_data = _comparable(after)
         if left_kind != right_kind or left.get('target') != right.get('target'):
             raise ValueError('Compare the same type of check and destination')
-        if left_kind == 'local_devices' and left['interface'] != right['interface']:
-            raise ValueError('Compare neighbor lists from the same interface')
+        if left_kind in ('local_devices', 'neighbor_observation') and left['interface'] != right['interface']:
+            raise ValueError('Compare neighbor observations from the same interface')
         fields = sorted(left_data.keys() | right_data.keys())
         comparison = {key: {'before': left_data.get(key), 'after': right_data.get(key)} for key in fields
                       if left_data.get(key) != right_data.get(key)}
         if left_kind == 'local_devices':
             previous, current = set(left_data['devices']), set(right_data['devices'])
             comparison = {'newly_seen_ipv4': sorted(current - previous), 'no_longer_cached_ipv4': sorted(previous - current)}
+        elif left_kind == 'neighbor_observation':
+            a, b = left_data['macs'], right_data['macs']
+            status = 'unknown'
+            if left['state'] == right['state'] == 'observed' and len(a) == len(b) == 1:
+                status = 'unchanged' if a == b else 'changed'
+            comparison = {'mac': {'status': status,
+                                  'before': {'state': left['state'], 'entries': left['entries']},
+                                  'after': {'state': right['state'], 'entries': right['entries']}}}
         return {'schema_version': 1, 'kind': 'snapshot_comparison', 'check_kind': left_kind,
                 'target': left.get('target'), 'before': {key: left[key] for key in ('interface', 'observed_at')},
                 'after': {key: right[key] for key in ('interface', 'observed_at')}, 'changes': comparison}

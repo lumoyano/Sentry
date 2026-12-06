@@ -193,11 +193,55 @@ def _trace(address, interface, source):
     return probes.result('inconclusive', 'no_final_reply', hops=hops)
 
 
-def run(interface, target, *, port=None, dns_server=None, trace=False):
+def _expected_values(subnet, gateway, vlan, http_status):
+    expected = {}
+    if subnet is not None:
+        if '/' not in subnet or not subnet.partition('/')[2].isdecimal():
+            raise ValueError('Use an IPv4 subnet in CIDR notation, such as 192.0.2.0/24')
+        expected['subnet'] = str(ipaddress.IPv4Network(subnet))
+    if gateway is not None:
+        expected['gateway'] = str(ipaddress.IPv4Address(gateway))
+    if vlan is not None:
+        if not 1 <= vlan <= 4094:
+            raise ValueError('Expected VLAN ID must be between 1 and 4094')
+        expected['advertised_pvid'] = vlan
+    if http_status is not None:
+        if not 200 <= http_status <= 599:
+            raise ValueError('Expected HTTP status must be between 200 and 599')
+        expected['http_status'] = http_status
+    return expected
+
+
+def _compare_expectations(report, expected):
+    link = report['link']
+    carrier_up = link['carrier']['result'] == 'pass'
+    subnets = sorted({str(ipaddress.IPv4Interface(cidr).network) for cidr in link['addresses'] if '/' in cidr})
+    vlans = sorted({pvid for peer in link.get('lldp', {}).get('neighbors', [])
+                    if (pvid := peer['advertised_pvid']) is not None and 1 <= pvid <= 4094})
+    values = {'subnet': subnets, 'gateway': link.get('gateway_ipv4'), 'advertised_pvid': vlans,
+              'http_status': report['checks']['http'].get('http_status')}
+    outcomes = {}
+    for name, wanted in expected.items():
+        observed = values[name]
+        if not carrier_up or not observed or (name == 'advertised_pvid' and len(vlans) > 1):
+            status = 'unknown'
+        else:
+            match = wanted in observed if isinstance(observed, list) else wanted == observed
+            status = 'match' if match else 'mismatch'
+        outcomes[name] = {'status': status, 'expected': wanted, 'observed': observed if carrier_up else None}
+    return outcomes
+
+
+def run(interface, target=None, *, port=None, dns_server=None, trace=False, expect_subnet=None,
+        expect_gateway=None, expect_vlan=None, expect_http_status=None):
     directory = _interface_files(interface)
     url = None
     host = target
-    if '://' in target and not trace:
+    expected = _expected_values(expect_subnet, expect_gateway, expect_vlan, expect_http_status)
+    if target is None:
+        if not expected or trace or port is not None or dns_server is not None:
+            raise ValueError('Supply a destination or run a link-only check with an expectation')
+    elif '://' in target and not trace:
         config._validate_url(target, None, require_dns=False)
         if port is not None:
             raise ValueError('Put the port in the URL when checking HTTP or HTTPS')
@@ -206,13 +250,17 @@ def run(interface, target, *, port=None, dns_server=None, trace=False):
         port = url.port or (443 if url.scheme == 'https' else 80)
     else:
         config._validate_host(host, None, require_dns=False)
+    if expect_http_status is not None and url is None:
+        raise ValueError('An HTTP status expectation requires an HTTP or HTTPS URL')
+    if url and expected:
+        expected.setdefault('http_status', 200)
     if port is not None and not 1 <= port <= 65535:
         raise ValueError('TCP port must be between 1 and 65535')
     if dns_server is not None and not _ipv4(dns_server):
         raise ValueError('DNS server must be a literal IPv4 address')
 
     routes = telemetry.RouteInspector(interface)
-    mode = 'trace' if trace else 'application' if url else 'tcp' if port else 'icmp'
+    mode = 'trace' if trace else 'application' if url else 'tcp' if port else 'icmp' if target else 'link'
     stages = {stage: probes.result('skipped', 'not_requested')
               for stage in ('dns', 'route', 'icmp', 'tcp', 'tls', 'http', 'trace')}
     report = {'schema_version': 1, 'observed_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
@@ -222,20 +270,33 @@ def run(interface, target, *, port=None, dns_server=None, trace=False):
         report['target'].update(scheme=url.scheme, path=url.path or '/')
     if trace:
         report['firewall'] = {'state': 'unknown', 'reason': 'hop_responses_do_not_identify_firewall_role'}
+    if target is not None:
+        _check_target(report, routes, target, dns_server, expect_http_status or 200)
+    if expected:
+        report['expectations'] = _compare_expectations(report, expected)
+    return report
+
+
+def _check_target(report, routes, target, dns_server, expected_http):
+    mode = report['mode']
+    interface = report['interface']
+    host = report['target']['host']
+    port = report['target']['port']
+    stages = report['checks']
     blocked = _destination(report, routes, interface, host, dns_server)
-    application_stages = ('tcp', 'tls', 'http') if url and url.scheme == 'https' else ('tcp', 'http')
+    application_stages = ('tcp', 'tls', 'http') if report['target'].get('scheme') == 'https' else ('tcp', 'http')
     requested = {'trace': ('trace',), 'application': application_stages, 'tcp': ('tcp',), 'icmp': ('icmp',)}[mode]
     if blocked:
         for stage in ('dns', 'route', *requested):
             if stages[stage]['reason'] == 'not_requested':
                 stages[stage] = probes.result('skipped', blocked)
-        return report
+        return
 
     address = report['resolved_ipv4']
-    if trace:
+    if mode == 'trace':
         stages['trace'] = _trace(address, interface, report['route']['source_ipv4'])
-    elif url:
-        reading = probes._http(target, address, interface, TIMEOUT, stages=stages)
+    elif mode == 'application':
+        reading = probes._http(target, address, interface, TIMEOUT, expected_status=expected_http, stages=stages)
         for index, stage in enumerate(requested):
             if stages[stage]['result'] != 'pass':
                 stages[stage] = reading
@@ -246,7 +307,6 @@ def run(interface, target, *, port=None, dns_server=None, trace=False):
         stages['tcp'] = _tcp(address, port, interface)
     else:
         stages['icmp'] = probes._ping(address, interface, TIMEOUT)
-    return report
 
 
 def render(report, as_json=False):
@@ -264,11 +324,13 @@ def render(report, as_json=False):
         return ' · '.join(details)
 
     link, target, route = (report[key] for key in ('link', 'target', 'route'))
-    host = target['host'] + (f":{target['port']}" if target['port'] else '')
-    lines = [f"Network Check · {report['interface']} · {report['observed_at']}",
-             f"Target       {host} ({report['mode']})", f"Link         {describe(link['carrier'])}",
+    lines = [f"Network Check · {report['interface']} · {report['observed_at']}"]
+    if target['host']:
+        host = target['host'] + (f":{target['port']}" if target['port'] else '')
+        lines.append(f"Target       {host} ({report['mode']})")
+    lines.extend([f"Link         {describe(link['carrier'])}",
              f"IPv4         {', '.join(link['addresses']) or 'unknown'}",
-             f"Gateway      {link['gateway_ipv4'] or 'unknown'}", f"DNS servers  {', '.join(link['dns_servers']) or 'unknown'}"]
+             f"Gateway      {link['gateway_ipv4'] or 'unknown'}", f"DNS servers  {', '.join(link['dns_servers']) or 'unknown'}"])
     if link['speed_mbps']:
         lines.append(f"Negotiated   {link['speed_mbps']} Mbps, {link['duplex'] or 'unknown'} duplex")
     if link['wifi'] and link['wifi']['associated']:
@@ -287,6 +349,11 @@ def render(report, as_json=False):
     for stage, reading in report['checks'].items():
         if reading['reason'] != 'not_requested':
             lines.append(f'{stage.upper():12} {describe(reading)}')
+    for name, verdict in report.get('expectations', {}).items():
+        value = verdict['observed']
+        observed = ', '.join(map(str, value)) if isinstance(value, list) else value
+        label = name.replace('_', ' ')
+        lines.append(f"Expected {label:16} {verdict['status']} · {verdict['expected']} expected, {observed or 'unknown'} observed")
     for hop in report['checks']['trace'].get('hops', []):
         rtt = f" {hop['rtt_ms']} ms" if hop['rtt_ms'] is not None else ''
         annotation = f" {hop['annotation']}" if hop['annotation'] else ''
