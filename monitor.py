@@ -17,6 +17,11 @@ import config
 import insights
 import probes
 import storage
+import telemetry
+from resolver import Resolver
+
+
+SPEED_REQUEST_TTL = 900
 
 
 @contextmanager
@@ -35,25 +40,26 @@ def collector_lock(database):
         yield
 
 
-def round_checks(settings, workers):
+def round_checks(settings, workers, endpoints=None, resolver=None):
     interface = settings['interface']
-    checks = {'ethernet': probes.carrier(interface)} if interface else {}
-    endpoints = settings['endpoints']
-    if interface and checks['ethernet']['result'] != 'pass':
-        reason = checks['ethernet']['reason']
+    key = telemetry.link_key(settings)
+    checks = {key: probes.carrier(interface)} if interface else {}
+    endpoints = settings['endpoints'] if endpoints is None else endpoints
+    if interface and checks[key]['result'] != 'pass':
+        reason = checks[key]['reason']
         state = 'skipped' if reason == 'carrier_down' else 'unavailable'
         checks.update((endpoint['name'], probes.result(state, reason)) for endpoint in endpoints)
     elif workers is None:
         for endpoint in endpoints:
-            checks[endpoint['name']] = probes.check(endpoint, interface, settings['probe_timeout_s'])
+            checks[endpoint['name']] = probes.check(endpoint, interface, settings['probe_timeout_s'], resolver)
     else:
-        jobs = {endpoint['name']: workers.submit(probes.check, endpoint, interface, settings['probe_timeout_s'])
+        jobs = {endpoint['name']: workers.submit(probes.check, endpoint, interface, settings['probe_timeout_s'], resolver)
                 for endpoint in endpoints}
         checks.update((name, job.result()) for name, job in jobs.items())
     return checks
 
 
-def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, speed_context=None):
+def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, speed_context=None, resolver=None):
     readings = [sample[1] for sample in samples]
     program_checks = {}
     if kind == 'hourly':
@@ -65,23 +71,23 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
                     program['expected_body'] = endpoint['hourly_expected_body']
                 programs.append(program)
         if programs:
-            program_checks = round_checks({**settings, 'endpoints': programs}, None)
-            program_checks.pop('ethernet', None)
+            program_checks = round_checks(settings, None, programs, resolver)
+            program_checks.pop(telemetry.link_key(settings), None)
     speed = None
     if speed_blocker is None:
         interface = settings['interface']
         if interface and probes.carrier(interface)['result'] != 'pass':
             speed = probes.result('skipped', 'carrier_not_ready')
         else:
-            speed = probes.measure_speed(settings['speed'], interface)
+            speed = probes.measure_speed(settings['speed'], interface, resolver)
     summary = {}
-    for name in readings[0] if readings else ():
-        checks = [reading[name] for reading in readings]
+    for name in dict.fromkeys(name for reading in readings for name in reading):
+        checks = [reading[name] for reading in readings if name in reading]
         latencies = [check['latency_ms'] for check in checks if check['result'] == 'pass' and check['latency_ms'] is not None]
-        summary[name] = {'passed': sum(check['result'] == 'pass' for check in checks),
+        summary[name] = {'observations': len(checks), 'passed': sum(check['result'] == 'pass' for check in checks),
                          'median_latency_ms': round(median(latencies), 2) if latencies else None}
     valid_baseline = (kind == 'baseline' and len(readings) == 3 and bool(summary)
-                      and all(item['passed'] == 3 for item in summary.values())
+                      and all(item['passed'] == item['observations'] for item in summary.values())
                       and (speed is None or speed['result'] == 'pass'))
     return time.time(), {'rounds': readings, 'summary': summary, 'speed': speed,
                          'sampled_at': [storage.utc(sample[0]) for sample in samples],
@@ -101,16 +107,63 @@ def speed_block_reason(settings, db, now, last_speed):
     return None
 
 
-def diagnostic_candidates(settings, now, first_round_at, speed_blocker, speed_requested):
+def speed_request_path(settings):
+    database = settings['database']
+    return database.with_suffix(database.suffix + '.speed-request')
+
+
+def queued_speed(settings, now, remove_expired=False):
+    path = speed_request_path(settings)
+    try:
+        queued = path.stat()
+    except FileNotFoundError:
+        return None
+    if now - queued.st_mtime > SPEED_REQUEST_TTL:
+        if remove_expired:
+            path.unlink(missing_ok=True)
+        return None
+    return {'slot': str(queued.st_mtime_ns), 'queued_at': storage.utc(queued.st_mtime),
+            'expires_at': storage.utc(queued.st_mtime + SPEED_REQUEST_TTL)}
+
+
+def queue_speed(settings):
+    if not settings['speed']:
+        raise ValueError('Configure [speed] before requesting a test')
+    path = speed_request_path(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        print('A speed request is already queued. Check /v1/speed for details.')
+    else:
+        print('Speed test queued for the collector. Check /v1/speed for status and results.')
+
+
+def diagnostic_candidates(settings, now, first_round_at, speed_blocker, speed_requested, requested_slot=None):
     local = datetime.fromtimestamp(now)
+    automatic = (settings.get('speed') or {}).get('automatic', True)
+    if speed_blocker is None and requested_slot:
+        yield 'manual', requested_slot, None
     if first_round_at is not None:
         first = datetime.fromtimestamp(first_round_at)
         if local.hour == settings['baseline_hour'] and first.hour == local.hour and first.date() == local.date():
-            yield 'baseline', local.date().isoformat(), speed_blocker
+            yield 'baseline', local.date().isoformat(), speed_blocker if automatic else 'automatic_speed_disabled'
         hourly_slot = int(now // settings['hourly_interval_s'])
-        yield 'hourly', str(hourly_slot), speed_blocker if settings['hourly_speed'] else 'hourly_speed_disabled'
-    if speed_blocker is None and speed_requested:
+        yield 'hourly', str(hourly_slot), speed_blocker if automatic and settings['hourly_speed'] else 'hourly_speed_disabled'
+    if automatic and speed_blocker is None and speed_requested:
         yield 'triggered', str(int(now * 1000)), None
+
+
+def due_endpoints(endpoints, intervals, deadlines, now):
+    due = []
+    for endpoint in endpoints:
+        name = endpoint['name']
+        deadline = deadlines.get(name, now)
+        if now >= deadline:
+            interval = intervals[name]
+            deadlines[name] = deadline + (int((now - deadline) // interval) + 1) * interval
+            due.append(endpoint)
+    return due
 
 
 def collect(settings):
@@ -125,6 +178,12 @@ def collect(settings):
             previous = None
             pending = None
             recent_samples = deque(maxlen=3)
+            connection = telemetry.ConnectionSampler(settings)
+            key = telemetry.link_key(settings)
+            resolver = Resolver(settings['dns_server'], settings['interface']) if settings['dns_server'] else None
+            deadlines = {}
+            intervals = {item['name']: item.get('interval_s', interval) for item in settings['endpoints']}
+            intervals[key] = interval
             trigger_endpoints = {}
             last_speed = storage.last_speed(db)
             last_prune = float('-inf')
@@ -134,25 +193,31 @@ def collect(settings):
                 monotonic = time.monotonic()
                 observed = time.time()
                 late = max(0, int((monotonic - deadline) // interval))
+                tick_at = deadline + late * interval
                 deadline += (late + 1) * interval
                 missed += late
                 if previous and abs((observed - previous[0]) - (monotonic - previous[1])) > interval:
                     missed = max(1, missed)
                 previous = observed, monotonic
-                checks = round_checks(settings, probes_pool)
+                due = due_endpoints(settings['endpoints'], intervals, deadlines, tick_at)
+                checks = round_checks(settings, probes_pool, due, resolver)
+                connection_state = connection.capture(monotonic, storage.utc(observed),
+                                                      checks.get(key, {}).get('result'), reset=bool(missed))
                 if missed:
                     recent_samples.clear()
                 recent_samples.append((observed, checks))
                 slow = [name for name, check in checks.items() if check['result'] == 'pass'
                         and check['latency_ms'] is not None and check['latency_ms'] > settings['latency_threshold_ms']]
-                if settings['speed']:
+                if settings['speed'] and settings['speed']['automatic']:
                     trigger_endpoints = {name: at for name, at in trigger_endpoints.items() if monotonic - at <= 300}
                     trigger_endpoints.update((name, monotonic) for name in slow)
                 sample = {'checks': checks, 'missed_rounds': missed, 'slow_endpoints': slow,
+                          'connection': connection_state,
                           'configuration_id': settings['configuration_id'],
                           'flag': any(check['result'] in ('fail', 'unavailable') for check in checks.values())}
                 with db:
-                    storage.add_sample(db, observed, sample, settings['failure_confirmations'], settings['recovery_confirmations'])
+                    storage.add_sample(db, observed, sample, settings['failure_confirmations'],
+                                       settings['recovery_confirmations'], intervals)
                     if pending and pending[1].done():
                         completed_at, payload = pending[1].result()
                         storage.finish_diagnostic(db, pending[0], completed_at, payload,
@@ -164,21 +229,29 @@ def collect(settings):
                 if pending is None:
                     now = time.time()
                     blocked = speed_block_reason(settings, db, now, last_speed)
-                    requested = blocked is None and (trigger_endpoints or storage.monitoring_speed(db))
+                    queued = queued_speed(settings, now, remove_expired=True) if settings['speed'] else None
+                    queued_slot = queued['slot'] if queued else None
+                    automatic = settings['speed'] and settings['speed']['automatic']
+                    requested = automatic and blocked is None and (trigger_endpoints or storage.monitoring_speed(db))
                     first_round_at = recent_samples[0][0] if len(recent_samples) == 3 else None
-                    for kind, slot, reason in diagnostic_candidates(settings, now, first_round_at, blocked, requested):
+                    for kind, slot, reason in diagnostic_candidates(settings, now, first_round_at, blocked, requested, queued_slot):
                         if storage.has_diagnostic(db, kind, slot):
+                            if kind == 'manual':
+                                speed_request_path(settings).unlink(missing_ok=True)
                             continue
                         run_speed = reason is None
                         at = time.time()
                         with db:
                             identifier = storage.begin_diagnostic(db, kind, slot, at, run_speed)
                         if identifier is not None:
+                            if kind == 'manual':
+                                speed_request_path(settings).unlink(missing_ok=True)
                             triggers = sorted(trigger_endpoints) if run_speed else []
-                            samples = tuple(recent_samples) if kind != 'triggered' else ()
-                            context = {'observed_at': storage.utc(observed), 'checks': checks} if run_speed else None
+                            samples = tuple(recent_samples) if kind in ('baseline', 'hourly') else ()
+                            context = {'observed_at': storage.utc(observed), 'checks': checks,
+                                       'connection': connection_state} if run_speed else None
                             pending = identifier, diagnostics_pool.submit(
-                                run_diagnostic, settings, kind, samples, reason, triggers, context,
+                                run_diagnostic, settings, kind, samples, reason, triggers, context, resolver,
                             )
                             if run_speed:
                                 last_speed = at
@@ -191,7 +264,53 @@ def collect(settings):
                     deadline += missed * interval
 
 
-def api_handler(settings):
+def speed_status(db, now, settings, limit):
+    speed = settings['speed']
+    attempts = storage.speed_attempts_since(db, now - 86400) if speed else 0
+    blocked = speed_block_reason(settings, db, now, storage.last_speed(db))
+    return {'enabled': speed is not None, 'connection': telemetry.identity(settings),
+            'peer': urlsplit(speed['url']).hostname if speed else None,
+            'configured_bytes': speed['bytes'] if speed else None,
+            'automatic': speed['automatic'] if speed else False,
+            'block_reason': blocked, 'queued': queued_speed(settings, now) if speed else None,
+            'budget': {'used': attempts, 'limit': speed['max_tests_per_day'], 'window_s': 86400} if speed else None,
+            'tests': storage.diagnostics(db, limit, speed_only=True)}
+
+
+def profile_key(settings):
+    return settings['interface'] or 'system'
+
+
+def profile_status(db, now, settings):
+    status = storage.status(db, now, settings['interval_s'] * 3, settings['endpoints'], settings['configuration_id'])
+    latest = status['latest'] or {}
+    status['connection'] = latest.get('connection') or telemetry.identity(settings)
+    if settings['speed']:
+        status['speed_budget'] = {'window_s': 86400, 'used': storage.speed_attempts_since(db, now - 86400),
+                                  'limit': settings['speed']['max_tests_per_day']}
+    return status
+
+
+def connection_overview(profiles, now):
+    connections = {}
+    for key, settings in profiles.items():
+        try:
+            with closing(storage.connect(settings['database'], read_only=True)) as db:
+                status = profile_status(db, now, settings)
+        except sqlite3.OperationalError:
+            status = {'connection': telemetry.identity(settings), 'status': 'unavailable', 'stale': True, 'latest': None}
+        connections[key] = {field: status[field] for field in ('connection', 'status', 'stale')}
+        connections[key]['last_sample_at'] = status['latest']['observed_at'] if status['latest'] else None
+    return {'profiles': connections}
+
+
+def api_handler(settings, included=()):
+    profiles = {profile_key(item): item for item in (settings, *included)}
+    if len(profiles) != 1 + len(included):
+        raise ValueError('Each served profile must use a distinct interface')
+    if len({item['database'] for item in profiles.values()}) != len(profiles):
+        raise ValueError('Each served profile must use a separate SQLite database')
+
     class Handler(BaseHTTPRequestHandler):
         def send_payload(self, status, payload, content_type='application/json'):
             content = (json.dumps(payload, allow_nan=False) + '\n' if content_type == 'application/json' else payload).encode('utf-8')
@@ -205,18 +324,30 @@ def api_handler(settings):
         def do_GET(self):
             request = urlsplit(self.path)
             route = request.path
+            if route == '/v1/connections':
+                self.send_payload(200, connection_overview(profiles, time.time()))
+                return
             readers = {'/v1/samples': storage.samples, '/v1/incidents': storage.incidents,
                        '/v1/diagnostics': storage.diagnostics, '/v1/baselines': storage.diagnostics}
             views = {'/v1/summary': insights.recent_summary, '/v1/baseline-comparison': insights.baseline_comparison}
             segments = route.strip('/').split('/')
             report = len(segments) == 4 and segments[:2] == ['v1', 'incidents'] and segments[3] == 'report'
-            if route != '/v1/status' and route not in readers and route not in views and not report:
+            if route not in ('/v1/status', '/v1/speed') and route not in readers and route not in views and not report:
                 self.send_payload(404, {'error': 'not_found'})
                 return
             try:
-                if route in readers:
-                    parameters = parse_qs(request.query, keep_blank_values=True)
-                    limits = parameters.get('limit', ['60'])
+                parameters = parse_qs(request.query, keep_blank_values=True, max_num_fields=8)
+            except ValueError:
+                self.send_payload(400, {'error': 'invalid_query'})
+                return
+            selected = parameters.get('profile', [profile_key(settings)])
+            if len(selected) != 1 or selected[0] not in profiles:
+                self.send_payload(404, {'error': 'unknown_profile'})
+                return
+            profile = profiles[selected[0]]
+            try:
+                if route in readers or route == '/v1/speed':
+                    limits = parameters.get('limit', ['12' if route == '/v1/speed' else '60'])
                     limit = int(limits[0])
                     if len(limits) != 1 or not 1 <= limit <= 120:
                         raise ValueError
@@ -229,15 +360,13 @@ def api_handler(settings):
                 return
 
             try:
-                with closing(storage.connect(settings['database'], read_only=True)) as db:
+                with closing(storage.connect(profile['database'], read_only=True)) as db:
                     if route == '/v1/status':
-                        now = time.time()
-                        payload = storage.status(db, now, settings['interval_s'] * 3, settings['endpoints'])
-                        if settings['speed']:
-                            payload['speed_budget'] = {'window_s': 86400, 'used': storage.speed_attempts_since(db, now - 86400),
-                                                       'limit': settings['speed']['max_tests_per_day']}
+                        payload = profile_status(db, time.time(), profile)
+                    elif route == '/v1/speed':
+                        payload = speed_status(db, time.time(), profile, limit)
                     elif route in views:
-                        payload = views[route](db, time.time(), settings)
+                        payload = views[route](db, time.time(), profile)
                     elif report:
                         row = db.execute('SELECT report FROM incidents WHERE id=?', (identifier,)).fetchone()
                         if row is None:
@@ -264,15 +393,20 @@ def main():
     parser.add_argument('--config', type=Path, default=Path('config.toml'))
     subcommands = parser.add_subparsers(dest='command', required=True)
     subcommands.add_parser('collect')
+    subcommands.add_parser('request-speed')
     serve = subcommands.add_parser('serve')
     serve.add_argument('--port', type=int, default=8765)
+    serve.add_argument('--include', type=Path, action='append', default=[], help='also expose this connection config')
     options = parser.parse_args()
     try:
         settings = config.load(options.config)
         if options.command == 'collect':
             collect(settings)
+        elif options.command == 'request-speed':
+            queue_speed(settings)
         else:
-            with ThreadingHTTPServer(('127.0.0.1', options.port), api_handler(settings)) as server:
+            included = [config.load(path) for path in options.include]
+            with ThreadingHTTPServer(('127.0.0.1', options.port), api_handler(settings, included)) as server:
                 print(f'API listening at http://127.0.0.1:{server.server_port}/v1/status', flush=True)
                 server.serve_forever()
     except KeyboardInterrupt:

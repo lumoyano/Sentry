@@ -19,7 +19,10 @@ import config
 import insights
 import monitor
 import probes
+import resolver
 import storage
+import telemetry
+import struct
 
 
 class IncidentsTest(unittest.TestCase):
@@ -54,6 +57,25 @@ class IncidentsTest(unittest.TestCase):
             storage.prune(db, 60)
             self.assertEqual(storage.samples(db, 10), [])
             self.assertIn('Recovery, confirmed', db.execute('SELECT report FROM incidents').fetchone()[0])
+
+    def test_duration_bounds_use_the_observations_around_each_transition(self):
+        with closing(storage.connect(self.path)) as db, db:
+            for at, outcome in [(0, 'pass'), (5, 'fail'), (10, 'fail'), (15, 'fail'), (20, 'pass'), (25, 'pass')]:
+                self.sample(db, at, outcome)
+            incident = storage.incidents(db, 1)[0]
+            report = db.execute('SELECT report FROM incidents').fetchone()[0]
+        self.assertEqual(incident['observed_window_s'], 15)
+        self.assertEqual(incident['duration_bounds'], {'min_s': 10, 'max_s': 20})
+        self.assertIn('Outage duration between adjacent checks: 10.0–20.0 s', report)
+
+    def test_slow_target_retains_its_own_timestamp_between_polls(self):
+        endpoints = [{'name': 'app', 'role': 'service', 'interval_s': 30}]
+        with closing(storage.connect(self.path)) as db, db:
+            storage.add_sample(db, 10, {'checks': {'app': probes.result('pass')}, 'flag': False, 'missed_rounds': 0}, 2, 2)
+            storage.add_sample(db, 15, {'checks': {}, 'flag': False, 'missed_rounds': 0}, 2, 2)
+            state = storage.status(db, 16, 15, endpoints)
+            self.assertEqual(state['monitored_services']['app']['observed_at'], storage.utc(10))
+            self.assertFalse(state['monitored_services']['app']['stale'])
 
     def test_speed_needs_repeated_measurements_and_follows_up_when_latency_recovers(self):
         with closing(storage.connect(self.path)) as db, db:
@@ -118,6 +140,71 @@ class IncidentsTest(unittest.TestCase):
 
 
 class ScheduleTest(unittest.TestCase):
+    def test_hostname_resolution_requires_an_explicit_resolver_and_caches_answer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.toml'
+            settings = ('interface="wlan0"\n[[endpoints]]\nname="host"\nrole="host"\nping="app.example"\n'
+                        'interval_s=30\n[[endpoints]]\nname="app"\nrole="service"\nurl="https://app.example/health"\n'
+                        'interval_s=60\nexpected_status=204\n')
+            path.write_text(settings, encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'configure dns_server'):
+                config.load(path)
+            path.write_text('dns_server="192.0.2.1"\n' + settings, encoding='utf-8')
+            loaded = config.load(path)
+            self.assertEqual(loaded['connection_medium'], 'wifi')
+            self.assertEqual(loaded['endpoints'][1]['expected_status'], 204)
+        dns = resolver.Resolver('192.0.2.1', 'wlan0')
+        with patch.object(dns, '_query', return_value=('192.0.2.20', 30)) as query:
+            self.assertEqual(dns.resolve('app.example', 1), '192.0.2.20')
+            self.assertEqual(dns.resolve('app.example', 1), '192.0.2.20')
+        self.assertEqual(query.call_count, 1)
+        question = resolver._question('app.example')
+        answer = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 30, 4) + b'\xc0\x00\x02\x14'
+        packet = struct.pack('!6H', 123, 0x8180, 1, 1, 0, 0) + question + answer
+        self.assertEqual(resolver.parse_reply(packet, 123, question), ('192.0.2.20', 30))
+        with self.assertRaises(resolver.DNSError):
+            resolver.parse_reply(packet[:-1], 123, question)
+
+    def test_per_target_cadences_skip_missed_slots(self):
+        endpoints = [{'name': 'host'}, {'name': 'app'}]
+        intervals = {'host': 5, 'app': 30}
+        deadlines = {}
+        self.assertEqual(monitor.due_endpoints(endpoints, intervals, deadlines, 100), endpoints)
+        self.assertEqual(monitor.due_endpoints(endpoints, intervals, deadlines, 105), endpoints[:1])
+        self.assertEqual(monitor.due_endpoints(endpoints, intervals, deadlines, 136), endpoints)
+        self.assertEqual(deadlines, {'host': 140, 'app': 160})
+
+    def test_wifi_metadata_and_rate_do_not_turn_link_rate_into_a_speed_test(self):
+        settings = {'interface': 'wlan0', 'connection_medium': 'wifi', 'connection_name': 'Home Wi-Fi'}
+        report = 'Connected to aa:bb:cc:dd:ee:ff (on wlan0)\n\tSSID: private\n\tfreq: 5745\n\tsignal: -60 dBm\n\ttx bitrate: 263.2 MBit/s\n'
+        sampler = telemetry.ConnectionSampler(settings)
+        initial = dict.fromkeys(telemetry.COUNTERS, 0)
+        second = {**initial, 'rx_bytes': 625000, 'rx_dropped': 2}
+        with patch('telemetry._ipv4', return_value=(['192.0.2.10'], '192.0.2.1')), \
+                patch('telemetry._command', return_value=report), patch('telemetry._counters', side_effect=[initial, second]):
+            first = sampler.capture(50, 'time-1', 'pass')
+            latest = sampler.capture(55, 'time-2', 'pass')
+        self.assertEqual(first['wifi']['tx_link_mbps'], 263.2)
+        self.assertNotIn('ssid', first['wifi'])
+        self.assertEqual(latest['traffic']['rx_mbps'], 1.0)
+        self.assertEqual(latest['traffic']['rx_dropped'], 2)
+        self.assertEqual(latest['metadata_observed_at'], 'time-1')
+
+    def test_manual_request_obeys_budget_and_expires(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'capture.sqlite3'
+            settings = {'database': path, 'speed': {'automatic': False}, 'baseline_hour': 3,
+                        'hourly_interval_s': 3600, 'hourly_speed': True}
+            monitor.queue_speed(settings)
+            at = time.time()
+            request = monitor.queued_speed(settings, at)
+            self.assertIsNotNone(request)
+            self.assertEqual(list(monitor.diagnostic_candidates(settings, at, None, None, True, request['slot'])),
+                             [('manual', request['slot'], None)])
+            self.assertEqual(list(monitor.diagnostic_candidates(settings, at, None, 'speed_cooldown', True, request['slot'])), [])
+            self.assertIsNone(monitor.queued_speed(settings, at + 901, remove_expired=True))
+            self.assertFalse(monitor.speed_request_path(settings).exists())
+
     def test_functional_url_cannot_add_a_new_host_or_change_readiness_history(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.toml'
@@ -159,7 +246,7 @@ class ScheduleTest(unittest.TestCase):
             _, baseline = monitor.run_diagnostic(settings, 'baseline', rounds, 'no_speed_peer', [])
         probe.assert_not_called()
         self.assertTrue(baseline['valid_baseline'])
-        self.assertEqual(baseline['summary']['web'], {'passed': 3, 'median_latency_ms': 10})
+        self.assertEqual(baseline['summary']['web'], {'observations': 3, 'passed': 3, 'median_latency_ms': 10})
         self.assertEqual(baseline['sampled_at'], [storage.utc(at) for at, _ in rounds])
         rounds[-1][1]['web'] = probes.result('fail', 'timeout')
         _, baseline = monitor.run_diagnostic(settings, 'baseline', rounds, 'no_speed_peer', [])
@@ -198,8 +285,14 @@ class LiveLoopbackTest(unittest.TestCase):
                             f'[speed]\nurl="{base}/speed.bin"\nbytes=65536\nmin_mbps=0.01\n',
                             encoding='utf-8')
             settings = config.load(path)
+            ethernet_config = Path(directory) / 'ethernet.toml'
+            ethernet_config.write_text(f'database="ethernet.sqlite3"\ninterface="eth0"\n'
+                                       f'[[endpoints]]\nname="wired_app"\nrole="service"\nurl="{base}/control"\n',
+                                       encoding='utf-8')
+            ethernet = config.load(ethernet_config)
+            storage.initialize(ethernet['database'])
 
-            class QuietAPI(monitor.api_handler(settings)):
+            class QuietAPI(monitor.api_handler(settings, [ethernet])):
                 def log_message(self, *args):
                     pass
 
@@ -234,6 +327,10 @@ class LiveLoopbackTest(unittest.TestCase):
                 try:
                     status = wait_for('status', lambda data: data['status'] == 'normal')
                     self.assertEqual(status['uplink']['reason'], 'not_configured')
+                    overview = json.loads(fetch('connections'))['profiles']
+                    self.assertEqual(overview['system']['status'], 'normal')
+                    self.assertEqual(overview['eth0']['connection']['interface'], 'eth0')
+                    self.assertIn('wired_app', json.loads(fetch('status?profile=eth0'))['monitored_services'])
                     diagnostics = wait_for('diagnostics', lambda data: any(item['kind'] == 'triggered' and item['measurements']
                                                                           for item in data['diagnostics']))
                     triggered = next(item['measurements'] for item in diagnostics['diagnostics'] if item['kind'] == 'triggered')

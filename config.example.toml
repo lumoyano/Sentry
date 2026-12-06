@@ -1,6 +1,9 @@
 # Replace the documentation addresses with your bench targets.
 database = ".state/sentry.sqlite3"
 interface = "eth0"
+connection_name = "Wired demo"
+# Set dns_server to the IPv4 address of the resolver on this connection to use DNS names.
+# dns_server = "192.0.2.1"
 interval_s = 5
 probe_timeout_s = 1
 latency_threshold_ms = 250
@@ -16,6 +19,13 @@ name = "gateway"
 role = "gateway"
 ping = "192.0.2.1"
 
+# Monitor a host independently of its application.
+# [[endpoints]]
+# name = "app_host"
+# role = "host"
+# ping = "machine.example"
+# interval_s = 30
+
 # Add an uplink target only when it is reachable across the router's WAN boundary.
 # [[endpoints]]
 # name = "uplink"
@@ -27,6 +37,9 @@ name = "service_1"
 role = "service"
 url = "http://192.0.2.20:8081/health.txt"
 expected_body = "ok"
+# Keep this entry independent of its host ping. HTTPS and DNS names are supported.
+# interval_s = 15
+# expected_status = 200
 # Optional functional check on the same IPv4 address, once per hour.
 # For a complete example with the Windows simulator see docs/WIRED_HOST.md.
 # hourly_url = "http://192.0.2.20:8081/service-1/check"
@@ -47,3 +60,4 @@ expected_body = "ok"
 # cooldown_s = 300
 # max_tests_per_day = 12 # Shared rolling 24-hour cap, including hourly and daily tests.
 # confirmations = 2
+# automatic = false # Only run speed tests requested with request-speed.

@@ -2,12 +2,18 @@
 
 import http.client
 import math
+import os
+import re
 import socket
+import ssl
 import subprocess
 import time
+from functools import lru_cache
 from pathlib import Path
 from threading import Timer
 from urllib.parse import urlsplit
+
+from resolver import DNSError
 
 
 def result(state, reason=None, latency_ms=None, **metrics):
@@ -25,18 +31,19 @@ def carrier(interface):
 def _ping(address, interface, timeout):
     if not interface:
         return result('unavailable', 'ping_requires_interface')
-    started = time.monotonic()
     try:
         completed = subprocess.run(
             ['ping', '-n', '-c', '1', '-W', str(math.ceil(timeout)), '-I', interface, address],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, text=True,
+            env={**os.environ, 'LC_ALL': 'C'},
         )
     except OSError:
         return result('unavailable', 'ping_unavailable')
     except subprocess.TimeoutExpired:
         return result('fail', 'timeout')
     if completed.returncode == 0:
-        return result('pass', latency_ms=round((time.monotonic() - started) * 1000, 2))
+        rtt = re.search(r'time[=<]\s*(\d+(?:\.\d+)?)\s*ms', completed.stdout)
+        return result('pass', latency_ms=float(rtt[1]) if rtt else None)
     if completed.returncode == 1:
         return result('fail', 'no_reply')
     return result('unavailable', 'ping_error')
@@ -49,11 +56,19 @@ def _interrupt(sock):
         pass
 
 
-def _http(url, interface, timeout, expected_body=None, speed_bytes=None):
+@lru_cache(maxsize=1)
+def _tls_context():
+    return ssl.create_default_context()
+
+
+def _http(url, address, interface, timeout, expected_body=None, expected_status=200, speed_bytes=None):
     target = urlsplit(url)
     started = time.monotonic()
     received = 0
-    connection = http.client.HTTPConnection(target.hostname, target.port or 80, timeout=timeout)
+    https = target.scheme == 'https'
+    port = target.port or (443 if https else 80)
+    connection = (http.client.HTTPSConnection(target.hostname, port, timeout=timeout, context=_tls_context())
+                  if https else http.client.HTTPConnection(target.hostname, port, timeout=timeout))
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if interface:
             try:
@@ -61,19 +76,28 @@ def _http(url, interface, timeout, expected_body=None, speed_bytes=None):
             except (AttributeError, OSError):
                 return result('unavailable', 'bind_failed')
         sock.settimeout(timeout)
-        timer = Timer(timeout, _interrupt, args=(sock,))
+        transport = sock
+        timer = Timer(timeout, lambda: _interrupt(transport))
         timer.daemon = True
         timer.start()
         try:
-            sock.connect((target.hostname, target.port or 80))
+            sock.connect((address, port))
             connection.sock = sock
+            if https:
+                transport = _tls_context().wrap_socket(sock, server_hostname=target.hostname, do_handshake_on_connect=False)
+                connection.sock = transport
+                remaining = timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise TimeoutError
+                connection.sock.settimeout(remaining)
+                connection.sock.do_handshake()
             path = target.path or '/'
             if target.query:
                 path += '?' + target.query
             connection.request('GET', path, headers={'Accept-Encoding': 'identity'})
             with connection.getresponse() as response:
                 latency = round((time.monotonic() - started) * 1000, 2)
-                if response.status != 200:
+                if response.status != expected_status:
                     return result('fail', 'unexpected_status', latency, http_status=response.status)
                 if speed_bytes is not None:
                     while received < speed_bytes:
@@ -86,13 +110,15 @@ def _http(url, interface, timeout, expected_body=None, speed_bytes=None):
                         return _speed_timeout(received, elapsed)
                     if received < speed_bytes:
                         return result('unavailable', 'short_payload', latency, bytes=received)
-                    return result('pass', latency_ms=latency, bytes=received, complete=True,
+                    return result('pass', latency_ms=latency, bytes=received, complete=True, elapsed_s=round(elapsed, 3),
                                   mbps=round(received * 8 / elapsed / 1_000_000, 2))
                 if expected_body is not None and response.read(257).strip() != expected_body.encode():
                     return result('fail', 'unexpected_body', latency)
                 if time.monotonic() - started >= timeout:
                     return result('fail', 'timeout')
-                return result('pass', latency_ms=latency)
+                return result('pass', latency_ms=latency, http_status=response.status)
+        except ssl.SSLCertVerificationError:
+            return result('fail', 'certificate_invalid')
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
             elapsed = time.monotonic() - started
             if isinstance(exc, TimeoutError) or elapsed >= timeout:
@@ -111,19 +137,41 @@ def _http(url, interface, timeout, expected_body=None, speed_bytes=None):
 
 def _speed_timeout(received, elapsed):
     if received:
-        return result('unavailable', 'speed_timeout', bytes=received, complete=False,
+        return result('unavailable', 'speed_timeout', bytes=received, complete=False, elapsed_s=round(elapsed, 3),
                       mbps=round(received * 8 / elapsed / 1_000_000, 2))
     return result('unavailable', 'speed_timeout', bytes=0, complete=False)
 
 
-def check(endpoint, interface, timeout):
-    if 'ping' in endpoint:
-        return _ping(endpoint['ping'], interface, timeout)
-    return _http(endpoint['url'], interface, timeout, endpoint.get('expected_body'))
+def check(endpoint, interface, timeout, resolver=None):
+    ping = 'ping' in endpoint
+    host = endpoint['ping'] if ping else urlsplit(endpoint['url']).hostname
+    started = time.monotonic()
+    try:
+        address = resolver.resolve(host, timeout) if resolver else host
+    except DNSError as exc:
+        return result('unavailable', str(exc))
+    remaining = timeout - (time.monotonic() - started)
+    if remaining <= 0:
+        return result('unavailable', 'dns_timeout')
+    reading = (_ping(address, interface, remaining) if ping else
+               _http(endpoint['url'], address, interface, remaining, endpoint.get('expected_body'),
+                     endpoint.get('expected_status', 200)))
+    if address != host:
+        reading['resolved_ipv4'] = address
+    return reading
 
 
-def measure_speed(settings, interface):
-    reading = _http(settings['url'], interface, settings['timeout_s'], speed_bytes=settings['bytes'])
+def measure_speed(settings, interface, resolver=None):
+    host = urlsplit(settings['url']).hostname
+    started = time.monotonic()
+    try:
+        address = resolver.resolve(host, settings['timeout_s']) if resolver else host
+    except DNSError as exc:
+        return result('unavailable', str(exc))
+    remaining = settings['timeout_s'] - (time.monotonic() - started)
+    if remaining <= 0:
+        return result('unavailable', 'dns_timeout')
+    reading = _http(settings['url'], address, interface, remaining, speed_bytes=settings['bytes'])
     if 'mbps' in reading and reading['mbps'] < settings['min_mbps']:
         return {**reading, 'result': 'fail', 'reason': 'below_speed_threshold'}
     if reading['result'] != 'pass':

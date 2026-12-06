@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS samples (
     id INTEGER PRIMARY KEY, observed_at REAL NOT NULL, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS samples_time ON samples(observed_at);
+CREATE TABLE IF NOT EXISTS latest_checks (
+    name TEXT PRIMARY KEY, observed_at REAL NOT NULL, reading TEXT NOT NULL, configuration_id TEXT
+);
 CREATE TABLE IF NOT EXISTS diagnostics (
     id INTEGER PRIMARY KEY, kind TEXT NOT NULL, slot TEXT NOT NULL,
     started_at REAL NOT NULL, run_speed INTEGER NOT NULL, completed_at REAL, payload TEXT,
@@ -49,18 +52,26 @@ def initialize(path):
     with closing(connect(path)) as db, db:
         db.executescript(SCHEMA)
         db.execute('DELETE FROM tracking')
+        db.execute('DELETE FROM latest_checks')
         db.execute("UPDATE incidents SET coverage = 'incomplete' WHERE ended_at IS NULL")
 
 
 def _incident(row):
     end = row['ended_at']
+    opening = json.loads(row['opening'])
+    recovery = json.loads(row['recovery']) if row['recovery'] else None
+    bounds = None
+    if end is not None and recovery and row['coverage'] == 'sampled':
+        last_pass = opening['first'].get('previous_at')
+        last_fail = recovery['first'].get('previous_at')
+        if last_pass is not None and last_fail is not None and last_pass <= row['started_at'] <= last_fail <= end:
+            bounds = {'min_s': round(last_fail - row['started_at'], 3), 'max_s': round(end - last_pass, 3)}
     return {
         'id': row['id'], 'kind': row['kind'], 'target': row['target'],
         'status': 'open' if end is None else 'closed', 'started_at': utc(row['started_at']),
         'ended_at': None if end is None else utc(end), 'coverage': row['coverage'],
         'observed_window_s': None if end is None else round(max(0, end - row['started_at']), 3),
-        'opening': json.loads(row['opening']),
-        'recovery': json.loads(row['recovery']) if row['recovery'] else None,
+        'duration_bounds': bounds, 'opening': opening, 'recovery': recovery,
     }
 
 
@@ -68,11 +79,15 @@ def _report(incident):
     lines = [
         f"# Incident {incident['id']} · {incident['target']}", '',
         f"- Type: {incident['kind']}", f"- Start: {incident['started_at']}",
-        f"- End: {incident['ended_at']}", f"- Observed window: {incident['observed_window_s']} s",
-        f"- Coverage: {incident['coverage']}", '',
-        'The window spans sampled transition times. It can include periods without observations.', '',
-        '## Evidence', '',
+        f"- End: {incident['ended_at']}", f"- Sampled window: {incident['observed_window_s']} s",
+        f"- Coverage: {incident['coverage']}",
     ]
+    if bounds := incident['duration_bounds']:
+        lines.append(f"- Outage duration between adjacent checks: {bounds['min_s']}–{bounds['max_s']} s")
+    else:
+        lines.append('- Outage duration range: unavailable from the recorded observations')
+    lines.extend(['', 'Start and end are the first failed and first recovered observations that were confirmed.',
+                  'The actual changes can fall between polls. A sampled window can span observation gaps.', '', '## Evidence', ''])
     for label, evidence in [('Opening', incident['opening']), ('Recovery', incident['recovery'])]:
         for stage in ('first', 'confirmed'):
             reading = evidence[stage]['reading']
@@ -94,20 +109,24 @@ def _report(incident):
                 detail = check['result'] if check else 'No sample'
                 if check and check.get('reason'):
                     detail += f" ({check['reason']})"
+                if check and check.get('last_seen_at'):
+                    detail += f" · last seen {check['last_seen_at']}"
                 readings.append(detail)
             lines.append(f'| {name} | {readings[0]} | {readings[1]} |')
     return '\n'.join(lines) + '\n'
 
 
-def track(db, kind, target, at, reading, count_to_open, count_to_close, context=None):
+def track(db, kind, target, at, reading, count_to_open, count_to_close, context=None, previous=None):
     opened = db.execute(
         'SELECT * FROM incidents WHERE kind=? AND target=? AND ended_at IS NULL', (kind, target),
     ).fetchone()
     direction = 'pass' if opened else 'fail'
     if reading['result'] != direction:
-        db.execute('DELETE FROM tracking WHERE kind=? AND target=?', (kind, target))
+        interrupted = db.execute('DELETE FROM tracking WHERE kind=? AND target=?', (kind, target)).rowcount
         if opened and reading['result'] in ('unavailable', 'skipped'):
             db.execute("UPDATE incidents SET coverage='incomplete' WHERE id=?", (opened['id'],))
+        elif opened and interrupted and opened['coverage'] == 'sampled':
+            db.execute("UPDATE incidents SET coverage='intermittent' WHERE id=?", (opened['id'],))
         return
 
     candidate = db.execute('SELECT * FROM tracking WHERE kind=? AND target=?', (kind, target)).fetchone()
@@ -115,6 +134,9 @@ def track(db, kind, target, at, reading, count_to_open, count_to_close, context=
     if context is not None:
         evidence['checks'] = context['checks']
         evidence['checks_at'] = context['observed_at']
+    opposite = 'fail' if direction == 'pass' else 'pass'
+    if previous and previous[1]['result'] == opposite:
+        evidence['previous_at'] = previous[0]
     count = candidate['count'] + 1 if candidate else 1
     first_at = candidate['first_at'] if candidate else at
     first_evidence = json.loads(candidate['first_evidence']) if candidate else evidence
@@ -139,12 +161,27 @@ def note_gap(db):
     db.execute("UPDATE incidents SET coverage='incomplete' WHERE kind='unreachable' AND ended_at IS NULL")
 
 
-def add_sample(db, at, payload, confirmations, recoveries):
+def _latest_checks(db, configuration_id):
+    return {row['name']: (row['observed_at'], json.loads(row['reading'])) for row in db.execute(
+        'SELECT name,observed_at,reading FROM latest_checks WHERE configuration_id IS ?', (configuration_id,),
+    )}
+
+
+def add_sample(db, at, payload, confirmations, recoveries, intervals=None):
+    intervals = intervals or {}
     if payload['missed_rounds']:
         note_gap(db)
-    context = {'checks': payload['checks'], 'observed_at': utc(at)}
+    configuration_id = payload.get('configuration_id')
+    prior = _latest_checks(db, configuration_id)
+    context = {'checks': {**{name: {**reading, 'last_seen_at': utc(when)} for name, (when, reading) in prior.items()},
+                          **payload['checks']}, 'observed_at': utc(at)}
     for name, reading in payload['checks'].items():
-        track(db, 'unreachable', name, at, reading, confirmations, recoveries, context)
+        previous = prior.get(name)
+        if previous and (payload['missed_rounds'] or not 0 < at - previous[0] <= 1.5 * intervals.get(name, 5)):
+            previous = None
+        track(db, 'unreachable', name, at, reading, confirmations, recoveries, context, previous)
+    db.executemany('INSERT OR REPLACE INTO latest_checks VALUES (?,?,?,?)',
+                   [(name, at, json.dumps(reading), configuration_id) for name, reading in payload['checks'].items()])
     db.execute('INSERT INTO samples(observed_at,payload) VALUES (?,?)', (at, json.dumps(payload)))
 
 
@@ -198,7 +235,7 @@ def incidents(db, limit):
     return [_incident(row) for row in db.execute('SELECT * FROM incidents ORDER BY id DESC LIMIT ?', (limit,))]
 
 
-def status(db, now, stale_seconds, endpoints):
+def status(db, now, stale_seconds, endpoints, configuration_id=None):
     latest = db.execute('SELECT * FROM samples ORDER BY id DESC LIMIT 1').fetchone()
     sample = _sample(latest) if latest else None
     stale = latest is None or not 0 <= now - latest['observed_at'] < stale_seconds
@@ -208,23 +245,35 @@ def status(db, now, stale_seconds, endpoints):
     speed = ({'observed_at': utc(speed_row['completed_at']), **json.loads(speed_row['payload'])['speed']}
              if speed_row else None)
     checks = sample['checks'] if sample else {}
+    dated = _latest_checks(db, configuration_id)
     blank = {'result': 'unavailable', 'reason': 'not_configured', 'latency_ms': None}
-    groups = {'gateway': {}, 'uplink': {}, 'service': {}}
+    groups = {'gateway': {}, 'uplink': {}, 'service': {}, 'host': {}}
     for endpoint in endpoints:
         name = endpoint['name']
-        groups[endpoint['role']][name] = checks.get(name, {**blank, 'reason': 'no_observations'})
+        when, reading = dated.get(name, (latest['observed_at'], checks[name]) if latest and name in checks else (None, None))
+        interval = endpoint.get('interval_s', stale_seconds / 3)
+        groups[endpoint['role']][name] = {
+            **(reading if reading is not None else {**blank, 'reason': 'no_observations'}),
+            'observed_at': utc(when) if when is not None else None,
+            'stale': when is None or not 0 <= now - when < interval * 3,
+            'interval_s': interval,
+        }
+    flagged = any(not reading['stale'] and reading['result'] in ('fail', 'unavailable')
+                  for group in groups.values() for reading in group.values())
     return {
-        'status': 'stale' if stale else 'flag' if sample['flag'] or open_count or (speed and speed['result'] == 'fail') else 'normal',
+        'status': 'stale' if stale else 'flag' if sample['flag'] or flagged or open_count or (speed and speed['result'] == 'fail') else 'normal',
         'stale': stale, 'latest': sample, 'open_incidents': open_count,
         'gateway': groups['gateway'] or blank, 'uplink': groups['uplink'] or blank,
-        'monitored_services': groups['service'], 'latest_speed': speed,
+        'monitored_services': groups['service'], 'monitored_hosts': groups['host'], 'latest_speed': speed,
     }
 
 
-def diagnostics(db, limit, baseline_only=False):
+def diagnostics(db, limit, baseline_only=False, speed_only=False):
     query = 'SELECT * FROM diagnostics'
     if baseline_only:
         query += " WHERE kind='baseline'"
+    elif speed_only:
+        query += ' WHERE run_speed=1'
     rows = db.execute(query + ' ORDER BY id DESC LIMIT ?', (limit,))
     return [{'id': row['id'], 'kind': row['kind'], 'slot': row['slot'],
              'started_at': utc(row['started_at']),

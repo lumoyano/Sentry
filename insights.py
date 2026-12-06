@@ -5,6 +5,7 @@ from math import ceil
 from statistics import median
 
 from storage import utc
+import telemetry
 
 
 WINDOW_S = 300
@@ -21,14 +22,21 @@ def recent_summary(db, now, settings):
     ).fetchall()
     names = [endpoint['name'] for endpoint in settings['endpoints']]
     if settings['interface']:
-        names.insert(0, 'ethernet')
+        names.insert(0, telemetry.link_key(settings))
     checks = {name: [] for name in names}
     missed = 0
+    signals = {}
+    traffic = []
     for row in rows:
         sample = json.loads(row['payload'])
         missed += sample['missed_rounds']
         for name in checks.keys() & sample['checks'].keys():
             checks[name].append(sample['checks'][name])
+        connection = sample.get('connection') or {}
+        if signal := (connection.get('wifi') or {}).get('signal_dbm'):
+            signals[connection['metadata_observed_at']] = signal
+        if connection.get('traffic'):
+            traffic.append(connection['traffic'])
 
     targets = {}
     for name, readings in checks.items():
@@ -44,10 +52,17 @@ def recent_summary(db, now, settings):
             'median_latency_ms': round(median(latencies), 2) if latencies else None,
             'p95_latency_ms': latencies[ceil(len(latencies) * 0.95) - 1] if latencies else None,
         }
+    connection = {**telemetry.identity(settings),
+                  'signal_samples': len(signals), 'min_signal_dbm': min(signals.values()) if signals else None,
+                  'median_signal_dbm': median(signals.values()) if signals else None,
+                  'traffic_intervals': len(traffic),
+                  'peak_rx_mbps': max((item['rx_mbps'] for item in traffic), default=None),
+                  'peak_tx_mbps': max((item['tx_mbps'] for item in traffic), default=None),
+                  **{key: sum(item[key] for item in traffic) if traffic else None for key in telemetry.COUNTERS[2:]}}
     return {'window_s': WINDOW_S, 'from': utc(start), 'through': utc(now), 'rounds': len(rows),
             'latest_at': utc(rows[0]['observed_at']) if rows else None,
             'stale': not rows or now - rows[0]['observed_at'] >= settings['interval_s'] * 3,
-            'missed_rounds': missed, 'targets': targets}
+            'missed_rounds': missed, 'targets': targets, 'connection': connection}
 
 
 def _recent_speed(db, now, speed, configuration_id):

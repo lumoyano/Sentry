@@ -4,6 +4,8 @@ A Raspberry Pi 5 monitor with a read-only test API. The collector records endpoi
 
 For the Windows spare PC, use the [wired-host simulator](docs/WIRED_HOST.md) to test service failure, latency, slow downloads, and an application that fails while its readiness endpoint stays healthy.
 
+For independent host and application schedules, passive Wi-Fi telemetry, manual speed tests, or running both connections through one API, see [connection profiles](docs/CONNECTIONS.md).
+
 ## What runs
 
 | When | What Sentry does |
@@ -34,6 +36,8 @@ The collector is the only writer. Keep `config.toml` and `.state/` private and u
 | Path | Shows |
 | --- | --- |
 | `/v1/status` | `normal`, `flag`, or `stale`, the latest round and speed measurement, and gateway, uplink, and service results. At the default cadence, data becomes stale after 15 seconds. |
+| `/v1/connections` | Connection identity and freshness for all served profiles. Use `?profile=<interface>` on other routes to select a profile. |
+| `/v1/speed` | Request queue, budget, and history for the configured download peer. |
 | `/v1/samples` | Recent timestamped rounds with per-target state, latency, reason, slow endpoints, and missed-round count. |
 | `/v1/summary` | The last five minutes per target, including passes, attempts, failures, skips, unavailable results, median and 95th-percentile latency, and recorded missed rounds. Latency statistics use successful measurements. |
 | `/v1/diagnostics` | Triggered, hourly, and baseline test results. Hourly records include `program_checks` for endpoints with functional checks. A record without a completion timestamp was started but has not produced a result. |
