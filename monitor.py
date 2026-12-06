@@ -17,6 +17,7 @@ import config
 import baselines
 import admin_console
 import insights
+import network_check
 import probes
 import storage
 import telemetry
@@ -559,6 +560,15 @@ def main():
     subcommands.add_parser('collect')
     subcommands.add_parser('request-speed')
     subcommands.add_parser('admin-token', help='show the local console token at the terminal')
+    check = subcommands.add_parser('network-check', help='check one destination on a selected interface')
+    check.add_argument('--tcp-port', type=int, help='check one TCP port on a bare host instead of ping')
+    trace = subcommands.add_parser('trace-path', help='actively trace one destination on a selected interface')
+    for command in (check, trace):
+        command.add_argument('--interface', required=True, help='Linux interface, for example eth0')
+        command.add_argument('--dns-server', help='use this IPv4 DNS server on the selected interface')
+        command.add_argument('--json', action='store_true', help='print the machine-readable report')
+        command.add_argument('target', help='IPv4 address or DNS name' if command is trace else
+                             'IPv4 address, DNS name, or HTTP/HTTPS URL')
     baseline = subcommands.add_parser('request-baseline')
     baseline.add_argument('--minutes', type=int)
     baseline.add_argument('--fresh', action='store_true', help='collect the window starting now')
@@ -569,6 +579,11 @@ def main():
     serve.add_argument('--admin', action='store_true', help='enable the authenticated local admin console')
     options = parser.parse_args()
     try:
+        if options.command in ('network-check', 'trace-path'):
+            report = network_check.run(options.interface, options.target, port=getattr(options, 'tcp_port', None),
+                                       dns_server=options.dns_server, trace=options.command == 'trace-path')
+            print(network_check.render(report, as_json=options.json))
+            return
         settings = config.load(options.config)
         if options.command == 'collect':
             signal.signal(signal.SIGTERM, _stop)

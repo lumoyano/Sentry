@@ -15,7 +15,7 @@ def _number(mapping, key, default, low, high, kind):
     return value
 
 
-def _validate_host(host, dns_server):
+def _validate_host(host, dns_server, *, require_dns=True):
     if not isinstance(host, str) or not host:
         raise ValueError('Use an IPv4 address or DNS name')
     try:
@@ -27,17 +27,17 @@ def _validate_host(host, dns_server):
     if len(name) > 253 or any(not re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', label)
                               for label in name.split('.')):
         raise ValueError(f'Invalid IPv4 address or DNS name: {host}')
-    if not dns_server:
+    if require_dns and not dns_server:
         raise ValueError(f'{host}: configure dns_server to use DNS names')
 
 
-def _validate_url(url, dns_server):
+def _validate_url(url, dns_server, *, require_dns=True):
     if not isinstance(url, str) or any(ord(char) < 33 or ord(char) > 126 for char in url):
         raise ValueError('Use an ASCII HTTP or HTTPS URL')
     target = urlsplit(url)
     if target.scheme not in ('http', 'https') or target.username is not None or target.fragment or target.port == 0:
         raise ValueError('Use an HTTP or HTTPS URL without credentials or a fragment')
-    _validate_host(target.hostname, dns_server)
+    _validate_host(target.hostname, dns_server, require_dns=require_dns)
 
 
 def read_toml(path, overrides=None):

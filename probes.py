@@ -61,7 +61,13 @@ def _tls_context():
     return ssl.create_default_context()
 
 
-def _http(url, address, interface, timeout, expected_body=None, expected_status=200, speed_bytes=None):
+def _bind(sock, interface):
+    if interface:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b'\0')
+
+
+def _http(url, address, interface, timeout, expected_body=None, expected_status=200, speed_bytes=None,
+          stages=None):
     target = urlsplit(url)
     started = time.monotonic()
     received = 0
@@ -70,11 +76,10 @@ def _http(url, address, interface, timeout, expected_body=None, expected_status=
     connection = (http.client.HTTPSConnection(target.hostname, port, timeout=timeout, context=_tls_context())
                   if https else http.client.HTTPConnection(target.hostname, port, timeout=timeout))
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        if interface:
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b'\0')
-            except (AttributeError, OSError):
-                return result('unavailable', 'bind_failed')
+        try:
+            _bind(sock, interface)
+        except (AttributeError, OSError):
+            return result('unavailable', 'bind_failed')
         sock.settimeout(timeout)
         transport = sock
         timer = Timer(timeout, lambda: _interrupt(transport))
@@ -82,8 +87,11 @@ def _http(url, address, interface, timeout, expected_body=None, expected_status=
         timer.start()
         try:
             sock.connect((address, port))
+            if stages is not None:
+                stages['tcp'] = result('pass', latency_ms=round((time.monotonic() - started) * 1000, 2))
             connection.sock = sock
             if https:
+                tls_started = time.monotonic()
                 transport = _tls_context().wrap_socket(sock, server_hostname=target.hostname, do_handshake_on_connect=False)
                 connection.sock = transport
                 remaining = timeout - (time.monotonic() - started)
@@ -91,6 +99,9 @@ def _http(url, address, interface, timeout, expected_body=None, expected_status=
                     raise TimeoutError
                 connection.sock.settimeout(remaining)
                 connection.sock.do_handshake()
+                if stages is not None:
+                    stages['tls'] = result('pass', latency_ms=round((time.monotonic() - tls_started) * 1000, 2),
+                                           version=transport.version())
             path = target.path or '/'
             if target.query:
                 path += '?' + target.query

@@ -58,9 +58,18 @@ def _ip_json(*args):
         return []
 
 
+def _ipv4_records(interface):
+    rows = _ip_json('addr', 'show', 'dev', interface)
+    return [address for row in rows for address in row.get('addr_info', []) if 'local' in address]
+
+
 def interface_ipv4(interface):
-    addresses = _ip_json('addr', 'show', 'dev', interface)
-    return [address['local'] for row in addresses for address in row.get('addr_info', []) if 'local' in address]
+    return [address['local'] for address in _ipv4_records(interface)]
+
+
+def interface_ipv4_prefixes(interface):
+    return [f"{address['local']}/{address['prefixlen']}" if 'prefixlen' in address else address['local']
+            for address in _ipv4_records(interface)]
 
 
 def configured_subnets(settings):

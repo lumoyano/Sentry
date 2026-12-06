@@ -8,6 +8,8 @@ For independent host and application schedules, passive Wi-Fi telemetry, manual 
 
 For a local administration panel with target and schedule editors, diagnostic actions, and collector controls, see [Sentry Administration](docs/ADMIN.md).
 
+For on-demand checks of a jack, route, or application from a chosen interface, see [Network Check](docs/NETWORK_CHECK.md). It also includes an opt-in path trace. See the [feature review backlog](docs/FEATURE_BACKLOG.md) for deferred ideas.
+
 ## What runs
 
 | When | What Sentry does |
