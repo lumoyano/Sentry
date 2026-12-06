@@ -1,4 +1,5 @@
 import http.server
+import ipaddress
 import json
 import subprocess
 import sys
@@ -77,6 +78,40 @@ class IncidentsTest(unittest.TestCase):
             self.assertEqual(state['monitored_services']['app']['observed_at'], storage.utc(10))
             self.assertFalse(state['monitored_services']['app']['stale'])
 
+    def test_status_only_host_is_visible_offline_without_an_incident_or_global_flag(self):
+        endpoints = [{'name': 'notebook', 'role': 'host', 'label': 'Personal notebook', 'incident_on_failure': False},
+                     {'name': 'server', 'role': 'host'}]
+        with closing(storage.connect(self.path)) as db, db:
+            for second in (5, 10):
+                checks = {'notebook': probes.result('fail', 'no_reply', incident_on_failure=False),
+                          'server': probes.result('pass')}
+                storage.add_sample(db, second, {'checks': checks, 'missed_rounds': 0}, 2, 2)
+            status = storage.status(db, 11, 15, endpoints)
+            self.assertEqual(status['status'], 'normal')
+            self.assertFalse(status['latest']['flag'])
+            self.assertEqual(status['monitored_hosts']['notebook']['label'], 'Personal notebook')
+            self.assertEqual(status['monitored_hosts']['notebook']['result'], 'fail')
+            self.assertFalse(status['monitored_hosts']['notebook']['incident_on_failure'])
+            self.assertEqual(storage.incidents(db, 5), [])
+            for second in (15, 20):
+                checks['server'] = probes.result('fail', 'no_reply')
+                storage.add_sample(db, second, {'checks': checks, 'missed_rounds': 0}, 2, 2)
+            self.assertEqual([item['target'] for item in storage.incidents(db, 5)], ['server'])
+
+    def test_switching_to_status_only_closes_an_open_incident_without_claiming_recovery(self):
+        with closing(storage.connect(self.path)) as db, db:
+            self.sample(db, 10, 'fail')
+            self.sample(db, 15, 'fail')
+        storage.initialize(self.path, ('service_1',))
+        with closing(storage.connect(self.path)) as db:
+            incident = storage.incidents(db, 1)[0]
+            report = db.execute('SELECT report FROM incidents').fetchone()[0]
+        self.assertEqual(incident['status'], 'closed')
+        self.assertEqual(incident['closure_reason'], 'incident_policy_disabled')
+        self.assertIsNone(incident['recovery'])
+        self.assertIsNone(incident['observed_window_s'])
+        self.assertIn('Recovery time is unknown', report)
+
     def test_speed_needs_repeated_measurements_and_follows_up_when_latency_recovers(self):
         with closing(storage.connect(self.path)) as db, db:
             for at, reading in [(100, 'fail'), (160, 'fail'), (220, 'pass'), (280, 'pass')]:
@@ -140,6 +175,34 @@ class IncidentsTest(unittest.TestCase):
 
 
 class ScheduleTest(unittest.TestCase):
+    def test_status_policy_is_validated_without_changing_measurement_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.toml'
+            basic = 'interface="wlan0"\n[[endpoints]]\nname="notebook"\nrole="host"\nping="192.0.2.7"\n'
+            path.write_text(basic, encoding='utf-8')
+            base = config.load(path)
+            path.write_text(basic + 'incident_on_failure=false\nlabel="Personal notebook"\n', encoding='utf-8')
+            changed = config.load(path)
+            self.assertEqual(changed['configuration_id'], base['configuration_id'])
+            self.assertFalse(changed['endpoints'][0]['incident_on_failure'])
+            path.write_text(basic + 'incident_on_failure=0\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'incident_on_failure'):
+                config.load(path)
+
+    def test_subnet_standby_sends_no_host_probes(self):
+        settings = {'interface': 'eth0', 'required_ipv4_subnet': ipaddress.IPv4Network('192.0.2.0/24'),
+                    'endpoints': [{'name': 'home_server', 'ping': '192.0.2.248'}], 'probe_timeout_s': 1}
+        with patch('telemetry.interface_ipv4', return_value=['198.51.100.22']), \
+                patch('probes.carrier', return_value=probes.result('pass')), patch('probes.check') as probe:
+            checks = monitor.round_checks(settings, None)
+            probe.assert_not_called()
+        self.assertEqual(checks['home_server']['reason'], 'outside_configured_subnet')
+        with patch('telemetry.interface_ipv4', return_value=['192.0.2.22']), \
+                patch('probes.carrier', return_value=probes.result('pass')), \
+                patch('probes.check', return_value=probes.result('pass')) as probe:
+            checks = monitor.round_checks(settings, None)
+            probe.assert_called_once()
+        self.assertEqual(checks['home_server']['result'], 'pass')
     def test_hostname_resolution_requires_an_explicit_resolver_and_caches_answer(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.toml'

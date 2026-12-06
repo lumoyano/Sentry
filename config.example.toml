@@ -4,6 +4,8 @@ interface = "eth0"
 connection_name = "Wired demo"
 # Set dns_server to the IPv4 address of the resolver on this connection to use DNS names.
 # dns_server = "192.0.2.1"
+# Keep probes in standby until this interface has an address in the expected subnet.
+# required_ipv4_subnet = "192.0.2.0/24"
 interval_s = 5
 probe_timeout_s = 1
 latency_threshold_ms = 250
@@ -25,6 +27,7 @@ ping = "192.0.2.1"
 # role = "host"
 # ping = "machine.example"
 # interval_s = 30
+# incident_on_failure = false
 
 # Add an uplink target only when it is reachable across the router's WAN boundary.
 # [[endpoints]]

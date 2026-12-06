@@ -1,5 +1,6 @@
 """Passive counters and network identity for the monitored interface."""
 
+import ipaddress
 import json
 import re
 import subprocess
@@ -11,8 +12,11 @@ COUNTERS = ('rx_bytes', 'tx_bytes', 'rx_dropped', 'tx_dropped', 'rx_errors', 'tx
 
 def identity(settings):
     interface = settings['interface']
-    return {'name': settings.get('connection_name', interface or 'System connection'),
-            'interface': interface, 'medium': settings.get('connection_medium', 'ethernet' if interface else 'system')}
+    result = {'name': settings.get('connection_name', interface or 'System connection'),
+              'interface': interface, 'medium': settings.get('connection_medium', 'ethernet' if interface else 'system')}
+    if subnet := settings.get('required_ipv4_subnet'):
+        result['required_ipv4_subnet'] = str(subnet)
+    return result
 
 
 def link_key(settings):
@@ -43,12 +47,20 @@ def _command(*args):
         return ''
 
 
-def _ipv4(interface):
+def interface_ipv4(interface):
     addresses = json.loads(_command('ip', '-j', '-4', 'addr', 'show', 'dev', interface) or '[]')
+    return [address['local'] for row in addresses for address in row.get('addr_info', []) if 'local' in address]
+
+
+def in_configured_subnet(settings):
+    subnet = settings.get('required_ipv4_subnet')
+    return subnet is None or any(ipaddress.IPv4Address(address) in subnet for address in interface_ipv4(settings['interface']))
+
+
+def _ipv4(interface):
     routes = json.loads(_command('ip', '-j', '-4', 'route', 'show', 'default', 'dev', interface) or '[]')
-    ipv4 = [address['local'] for row in addresses for address in row.get('addr_info', []) if 'local' in address]
     gateway = next((route['gateway'] for route in routes if 'gateway' in route), None)
-    return ipv4, gateway
+    return interface_ipv4(interface), gateway
 
 
 def _counters(interface):

@@ -40,11 +40,15 @@ def collector_lock(database):
         yield
 
 
-def round_checks(settings, workers, endpoints=None, resolver=None):
+def round_checks(settings, workers, endpoints=None, resolver=None, network_ready=None):
     interface = settings['interface']
     key = telemetry.link_key(settings)
     checks = {key: probes.carrier(interface)} if interface else {}
     endpoints = settings['endpoints'] if endpoints is None else endpoints
+    ready = telemetry.in_configured_subnet(settings) if network_ready is None else network_ready
+    if not ready:
+        return {name: probes.result('skipped', 'outside_configured_subnet')
+                for name in (*checks, *(endpoint['name'] for endpoint in endpoints))}
     if interface and checks[key]['result'] != 'pass':
         reason = checks[key]['reason']
         state = 'skipped' if reason == 'carrier_down' else 'unavailable'
@@ -76,7 +80,9 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
     speed = None
     if speed_blocker is None:
         interface = settings['interface']
-        if interface and probes.carrier(interface)['result'] != 'pass':
+        if not telemetry.in_configured_subnet(settings):
+            speed = probes.result('skipped', 'outside_configured_subnet')
+        elif interface and probes.carrier(interface)['result'] != 'pass':
             speed = probes.result('skipped', 'carrier_not_ready')
         else:
             speed = probes.measure_speed(settings['speed'], interface, resolver)
@@ -169,14 +175,17 @@ def due_endpoints(endpoints, intervals, deadlines, now):
 def collect(settings):
     path = settings['database']
     interval = settings['interval_s']
+    endpoint_options = {target['name']: target for target in settings['endpoints']}
+    exempt_targets = tuple(name for name, target in endpoint_options.items() if not target.get('incident_on_failure', True))
     with collector_lock(path):
-        storage.initialize(path)
+        storage.initialize(path, exempt_targets)
         with closing(storage.connect(path)) as db, ThreadPoolExecutor(max_workers=32) as probes_pool, \
                 ThreadPoolExecutor(max_workers=1) as diagnostics_pool:
             deadline = time.monotonic()
             missed = 0
             previous = None
             pending = None
+            network_was_ready = None
             recent_samples = deque(maxlen=3)
             connection = telemetry.ConnectionSampler(settings)
             key = telemetry.link_key(settings)
@@ -199,13 +208,26 @@ def collect(settings):
                 if previous and abs((observed - previous[0]) - (monotonic - previous[1])) > interval:
                     missed = max(1, missed)
                 previous = observed, monotonic
+                network_ready = telemetry.in_configured_subnet(settings)
+                changed_network = network_ready != network_was_ready
+                network_was_ready = network_ready
+                if changed_network:
+                    deadlines.clear()
                 due = due_endpoints(settings['endpoints'], intervals, deadlines, tick_at)
-                checks = round_checks(settings, probes_pool, due, resolver)
+                checks = round_checks(settings, probes_pool, due, resolver, network_ready)
+                for name, reading in checks.items():
+                    if name in endpoint_options:
+                        target = endpoint_options[name]
+                        reading['incident_on_failure'] = target.get('incident_on_failure', True)
+                        if 'label' in target:
+                            reading['label'] = target['label']
                 connection_state = connection.capture(monotonic, storage.utc(observed),
-                                                      checks.get(key, {}).get('result'), reset=bool(missed))
-                if missed:
+                                                      checks.get(key, {}).get('result'), reset=bool(missed) or changed_network)
+                connection_state['capture_state'] = 'active' if network_ready else 'standby'
+                if missed or not network_ready:
                     recent_samples.clear()
-                recent_samples.append((observed, checks))
+                if network_ready:
+                    recent_samples.append((observed, checks))
                 slow = [name for name, check in checks.items() if check['result'] == 'pass'
                         and check['latency_ms'] is not None and check['latency_ms'] > settings['latency_threshold_ms']]
                 if settings['speed'] and settings['speed']['automatic']:
@@ -213,8 +235,7 @@ def collect(settings):
                     trigger_endpoints.update((name, monotonic) for name in slow)
                 sample = {'checks': checks, 'missed_rounds': missed, 'slow_endpoints': slow,
                           'connection': connection_state,
-                          'configuration_id': settings['configuration_id'],
-                          'flag': any(check['result'] in ('fail', 'unavailable') for check in checks.values())}
+                          'configuration_id': settings['configuration_id']}
                 with db:
                     storage.add_sample(db, observed, sample, settings['failure_confirmations'],
                                        settings['recovery_confirmations'], intervals)
@@ -226,7 +247,7 @@ def collect(settings):
                     if monotonic - last_prune >= 60:
                         storage.prune(db, observed - settings['raw_retention_days'] * 86400)
                         last_prune = monotonic
-                if pending is None:
+                if pending is None and network_ready:
                     now = time.time()
                     blocked = speed_block_reason(settings, db, now, last_speed)
                     queued = queued_speed(settings, now, remove_expired=True) if settings['speed'] else None
@@ -285,6 +306,8 @@ def profile_status(db, now, settings):
     status = storage.status(db, now, settings['interval_s'] * 3, settings['endpoints'], settings['configuration_id'])
     latest = status['latest'] or {}
     status['connection'] = latest.get('connection') or telemetry.identity(settings)
+    if not status['stale'] and status['connection'].get('capture_state') == 'standby':
+        status['status'] = 'standby'
     if settings['speed']:
         status['speed_budget'] = {'window_s': 86400, 'used': storage.speed_attempts_since(db, now - 86400),
                                   'limit': settings['speed']['max_tests_per_day']}

@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 
@@ -47,19 +48,30 @@ def connect(path, read_only=False):
     return db
 
 
-def initialize(path):
+def initialize(path, exempt_targets=()):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as db, db:
         db.executescript(SCHEMA)
         db.execute('DELETE FROM tracking')
         db.execute('DELETE FROM latest_checks')
         db.execute("UPDATE incidents SET coverage = 'incomplete' WHERE ended_at IS NULL")
+        if exempt_targets:
+            placeholders = ','.join('?' for _ in exempt_targets)
+            active = db.execute("SELECT * FROM incidents WHERE kind='unreachable' AND ended_at IS NULL "
+                                f'AND target IN ({placeholders})', exempt_targets).fetchall()
+            for row in active:
+                stopped = max(row['started_at'], time.time())
+                reason = json.dumps({'closure_reason': 'incident_policy_disabled'})
+                _close(db, row['id'], stopped, reason)
 
 
 def _incident(row):
     end = row['ended_at']
     opening = json.loads(row['opening'])
     recovery = json.loads(row['recovery']) if row['recovery'] else None
+    closure_reason = recovery.get('closure_reason') if recovery else None
+    if closure_reason:
+        recovery = None
     bounds = None
     if end is not None and recovery and row['coverage'] == 'sampled':
         last_pass = opening['first'].get('previous_at')
@@ -70,8 +82,8 @@ def _incident(row):
         'id': row['id'], 'kind': row['kind'], 'target': row['target'],
         'status': 'open' if end is None else 'closed', 'started_at': utc(row['started_at']),
         'ended_at': None if end is None else utc(end), 'coverage': row['coverage'],
-        'observed_window_s': None if end is None else round(max(0, end - row['started_at']), 3),
-        'duration_bounds': bounds, 'opening': opening, 'recovery': recovery,
+        'observed_window_s': None if end is None or closure_reason else round(max(0, end - row['started_at']), 3),
+        'duration_bounds': bounds, 'opening': opening, 'recovery': recovery, 'closure_reason': closure_reason,
     }
 
 
@@ -79,26 +91,34 @@ def _report(incident):
     lines = [
         f"# Incident {incident['id']} · {incident['target']}", '',
         f"- Type: {incident['kind']}", f"- Start: {incident['started_at']}",
-        f"- End: {incident['ended_at']}", f"- Sampled window: {incident['observed_window_s']} s",
+        f"- {'Policy changed at' if incident['closure_reason'] else 'End'}: {incident['ended_at']}",
         f"- Coverage: {incident['coverage']}",
     ]
+    if incident['closure_reason']:
+        lines.append('- Closed because incident tracking was disabled for this target. Recovery time is unknown.')
+    else:
+        lines.append(f"- Sampled window: {incident['observed_window_s']} s")
     if bounds := incident['duration_bounds']:
         lines.append(f"- Outage duration between adjacent checks: {bounds['min_s']}–{bounds['max_s']} s")
     else:
         lines.append('- Outage duration range: unavailable from the recorded observations')
-    lines.extend(['', 'Start and end are the first failed and first recovered observations that were confirmed.',
-                  'The actual changes can fall between polls. A sampled window can span observation gaps.', '', '## Evidence', ''])
+    if not incident['closure_reason']:
+        lines.extend(['', 'Start and end are the first failed and first recovered observations that were confirmed.',
+                      'The actual changes can fall between polls. A sampled window can span observation gaps.'])
+    lines.extend(['', '## Evidence', ''])
     for label, evidence in [('Opening', incident['opening']), ('Recovery', incident['recovery'])]:
+        if evidence is None:
+            continue
         for stage in ('first', 'confirmed'):
             reading = evidence[stage]['reading']
             detail = reading.get('reason') or reading['result']
             if 'mbps' in reading:
                 detail += f" ({reading['mbps']} Mbps)"
             lines.append(f"- {label}, {stage}, {evidence[stage]['at']} · {detail}")
-    confirms = [incident['opening']['confirmed'], incident['recovery']['confirmed']]
+    confirms = [incident['opening']['confirmed'], (incident['recovery'] or {}).get('confirmed', {})]
     opening, recovery = (evidence.get('checks', {}) for evidence in confirms)
     if opening or recovery:
-        times = [evidence.get('checks_at', evidence['at']) for evidence in confirms]
+        times = [evidence.get('checks_at', evidence.get('at', 'unavailable')) for evidence in confirms]
         lines.extend(['', '## Checks alongside the confirming observations', '',
                       f'Opening checks at {times[0]}. Recovery checks at {times[1]}.', '',
                       '| Target | At opening | At recovery |', '| --- | --- | --- |'])
@@ -114,6 +134,12 @@ def _report(incident):
                 readings.append(detail)
             lines.append(f'| {name} | {readings[0]} | {readings[1]} |')
     return '\n'.join(lines) + '\n'
+
+
+def _close(db, incident_id, at, recovery):
+    db.execute('UPDATE incidents SET ended_at=?, recovery=? WHERE id=?', (at, recovery, incident_id))
+    row = db.execute('SELECT * FROM incidents WHERE id=?', (incident_id,)).fetchone()
+    db.execute('UPDATE incidents SET report=? WHERE id=?', (_report(_incident(row)), incident_id))
 
 
 def track(db, kind, target, at, reading, count_to_open, count_to_close, context=None, previous=None):
@@ -147,10 +173,7 @@ def track(db, kind, target, at, reading, count_to_open, count_to_close, context=
     confirmed = json.dumps({'first': first_evidence, 'confirmed': evidence})
     db.execute('DELETE FROM tracking WHERE kind=? AND target=?', (kind, target))
     if opened:
-        db.execute('UPDATE incidents SET ended_at=?, recovery=? WHERE id=?',
-                   (max(opened['started_at'], first_at), confirmed, opened['id']))
-        row = db.execute('SELECT * FROM incidents WHERE id=?', (opened['id'],)).fetchone()
-        db.execute('UPDATE incidents SET report=? WHERE id=?', (_report(_incident(row)), opened['id']))
+        _close(db, opened['id'], max(opened['started_at'], first_at), confirmed)
     else:
         db.execute('INSERT INTO incidents(kind,target,started_at,opening,coverage) VALUES (?,?,?,?,?)',
                    (kind, target, first_at, confirmed, 'periodic' if kind == 'slow_speed' else 'sampled'))
@@ -167,6 +190,10 @@ def _latest_checks(db, configuration_id):
     )}
 
 
+def attention(reading):
+    return reading.get('incident_on_failure', True) and reading['result'] in ('fail', 'unavailable')
+
+
 def add_sample(db, at, payload, confirmations, recoveries, intervals=None):
     intervals = intervals or {}
     if payload['missed_rounds']:
@@ -176,13 +203,16 @@ def add_sample(db, at, payload, confirmations, recoveries, intervals=None):
     context = {'checks': {**{name: {**reading, 'last_seen_at': utc(when)} for name, (when, reading) in prior.items()},
                           **payload['checks']}, 'observed_at': utc(at)}
     for name, reading in payload['checks'].items():
+        if not reading.get('incident_on_failure', True):
+            continue
         previous = prior.get(name)
         if previous and (payload['missed_rounds'] or not 0 < at - previous[0] <= 1.5 * intervals.get(name, 5)):
             previous = None
         track(db, 'unreachable', name, at, reading, confirmations, recoveries, context, previous)
     db.executemany('INSERT OR REPLACE INTO latest_checks VALUES (?,?,?,?)',
                    [(name, at, json.dumps(reading), configuration_id) for name, reading in payload['checks'].items()])
-    db.execute('INSERT INTO samples(observed_at,payload) VALUES (?,?)', (at, json.dumps(payload)))
+    sample = {**payload, 'flag': any(attention(reading) for reading in payload['checks'].values())}
+    db.execute('INSERT INTO samples(observed_at,payload) VALUES (?,?)', (at, json.dumps(sample)))
 
 
 def monitoring_speed(db):
@@ -254,11 +284,12 @@ def status(db, now, stale_seconds, endpoints, configuration_id=None):
         interval = endpoint.get('interval_s', stale_seconds / 3)
         groups[endpoint['role']][name] = {
             **(reading if reading is not None else {**blank, 'reason': 'no_observations'}),
+            'label': endpoint.get('label', name), 'incident_on_failure': endpoint.get('incident_on_failure', True),
             'observed_at': utc(when) if when is not None else None,
             'stale': when is None or not 0 <= now - when < interval * 3,
             'interval_s': interval,
         }
-    flagged = any(not reading['stale'] and reading['result'] in ('fail', 'unavailable')
+    flagged = any(not reading['stale'] and attention(reading)
                   for group in groups.values() for reading in group.values())
     return {
         'status': 'stale' if stale else 'flag' if sample['flag'] or flagged or open_count or (speed and speed['result'] == 'fail') else 'normal',

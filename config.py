@@ -48,6 +48,7 @@ def load(path):
         'failure_confirmations', 'recovery_confirmations', 'raw_retention_days',
         'hourly_interval_s', 'hourly_speed', 'baseline_hour', 'endpoints', 'speed',
         'connection_name', 'connection_medium', 'record_ssid', 'dns_server',
+        'required_ipv4_subnet',
     }
     if unknown:
         raise ValueError(f'Unknown settings: {", ".join(sorted(unknown))}')
@@ -64,6 +65,11 @@ def load(path):
         raise ValueError('connection_name must be 1–60 printable characters')
     if type(raw.get('record_ssid', False)) is not bool:
         raise ValueError('record_ssid must be true or false')
+    required_subnet = raw.get('required_ipv4_subnet')
+    if required_subnet is not None:
+        if not interface or not isinstance(required_subnet, str) or '/' not in required_subnet:
+            raise ValueError('required_ipv4_subnet needs an interface and IPv4 prefix in CIDR form')
+        required_subnet = ipaddress.IPv4Network(required_subnet)
     dns_server = raw.get('dns_server')
     if dns_server is not None:
         if not isinstance(dns_server, str):
@@ -82,13 +88,18 @@ def load(path):
     for endpoint in endpoints:
         if not isinstance(endpoint, dict) or set(endpoint) - {
             'name', 'role', 'url', 'ping', 'expected_body', 'expected_status', 'interval_s',
-            'hourly_url', 'hourly_expected_body',
+            'hourly_url', 'hourly_expected_body', 'incident_on_failure', 'label',
         }:
             raise ValueError('Invalid endpoint settings')
         name = endpoint.get('name', '')
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', name) or name in seen:
             raise ValueError(f'Invalid or duplicate endpoint name: {name}')
         seen.add(name)
+        if type(endpoint.get('incident_on_failure', True)) is not bool:
+            raise ValueError(f'{name}: incident_on_failure must be true or false')
+        label = endpoint.get('label', name)
+        if not isinstance(label, str) or not 1 <= len(label) <= 60 or not label.isprintable():
+            raise ValueError(f'{name}: label must be 1–60 printable characters')
         if endpoint.get('role') not in ('gateway', 'uplink', 'host', 'service') or ('ping' in endpoint) == ('url' in endpoint):
             raise ValueError(f'{name} needs a valid role and exactly one ping target or HTTP(S) URL')
         cadence = _number(endpoint, 'interval_s', interval, interval, 86400, (int,))
@@ -132,7 +143,8 @@ def load(path):
         }
     if raw.get('hourly_speed') and speed is None:
         raise ValueError('hourly_speed requires a speed peer')
-    passive_endpoints = [{key: value for key, value in endpoint.items() if not key.startswith('hourly_')}
+    passive_endpoints = [{key: value for key, value in endpoint.items()
+                         if not key.startswith('hourly_') and key not in ('incident_on_failure', 'label')}
                          for endpoint in endpoints]
     measurement_setup = {'interface': interface, 'endpoints': sorted(passive_endpoints, key=lambda endpoint: endpoint['name']),
                          'speed': {'url': speed['url'], 'bytes': speed['bytes']} if speed else None}
@@ -143,7 +155,7 @@ def load(path):
         'database': (path.parent / database).resolve(), 'interface': interface, 'endpoints': endpoints,
         'configuration_id': configuration_id,
         'connection_name': connection_name, 'connection_medium': medium, 'record_ssid': raw.get('record_ssid', False),
-        'dns_server': dns_server,
+        'dns_server': dns_server, 'required_ipv4_subnet': required_subnet,
         'interval_s': interval, 'probe_timeout_s': _number(raw, 'probe_timeout_s', 1, 0.05, min(interval, 5), (int, float)),
         'latency_threshold_ms': _number(raw, 'latency_threshold_ms', 250, 1, 60000, (int, float)),
         'failure_confirmations': _number(raw, 'failure_confirmations', 2, 1, 10, (int,)),

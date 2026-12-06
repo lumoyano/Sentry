@@ -29,9 +29,11 @@ interval_s = 15
 
 [[endpoints]]
 name = "vm_host"
+label = "Virtual machine host"
 role = "host"
 ping = "vm1.example"
 interval_s = 30
+incident_on_failure = false
 
 [[endpoints]]
 name = "vm_application"
@@ -48,6 +50,10 @@ max_tests_per_day = 4
 ```
 
 Use a target interval that is a multiple of the collector interval. An omitted interval uses the collector cadence. Each host or application has separate freshness and incident confirmation. The HTTP check uses GET, can validate a short body, follows no redirects, and verifies HTTPS certificates. Use `hourly_url` if a fast readiness entry also needs a same-host functional check. For independent cadence, give the application its own entry.
+
+`incident_on_failure` defaults to `true`. Set it to `false` for devices that can sleep or disconnect normally. Sentry still records their failures in status and history. Changing an open target to status-only closes the existing incident as a policy change and leaves its recovery time unknown.
+
+For a movable Ethernet connection, set `required_ipv4_subnet` at the top of its profile, for example `required_ipv4_subnet = "192.0.2.0/24"`. The collector stays in `standby` with no outbound probes until that interface holds an address in the subnet. Switching networks keeps the database and resumes probing when the configured subnet returns.
 
 `/v1/status` shows the profile and interface, current IPv4 and gateway, and Wi-Fi signal, frequency, and negotiated link rates when the OS provides them. Each sample includes interface traffic counters and rates derived from the previous interval. Those rates describe traffic the Pi saw. Negotiated Wi-Fi rates describe the radio association. The speed test measures a specific transfer to the configured peer.
 
