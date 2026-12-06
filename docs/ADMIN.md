@@ -1,48 +1,52 @@
-# Sentry Administration
+# Sentry Administration Setup
 
-The desktop administrator uses a navigation tree, lists, and Properties dialogs. It runs on the workstation or on the Pi's desktop with Python and Tk. Status is available as soon as it connects. Configuration changes and collector controls require the admin token.
+Use the **ⓘ Setup** button in the upper-right corner or press **F1** to open this guide. You can leave the guide open while following the steps. Select a command and press **Ctrl+C** to copy it.
 
-## Connection
+## 1. Connect to the Pi
 
-From the workstation, forward the Pi's management port over SSH. Use the actual Pi username and address. Reuse the existing tunnel when it already forwards this port.
+The desktop app connects through a local port. If **Connections** already shows your Pi's profiles, the tunnel is ready. Otherwise, run this in PowerShell and leave that terminal open. Replace `<pi-user>` and `<pi-wifi-ip>` with the Pi's SSH username and Wi-Fi address.
 
 ```sh
 ssh -N -L 127.0.0.1:8766:127.0.0.1:8766 <pi-user>@<pi-wifi-ip>
 ```
 
-From the Sentry checkout on the workstation, open the desktop administrator.
+Open another PowerShell window in the Sentry folder on the workstation to start the app.
 
 ```powershell
 python admin_desktop.py
 ```
 
-Use `--port` if the local tunnel listens on a different port. The supervised Pi API uses `--admin`. On the Pi, retrieve the existing token with the following command and paste it in **Unlock**. The desktop app holds the token in memory until you lock it or close the window.
+The app needs Python with Tk. Use `--port` if your local SSH tunnel listens on a port other than `8766`. If the connection fails, check that the SSH terminal is still open, then click **Refresh** or press **F5**. The supervised Pi API uses `--admin`.
+
+## 2. Unlock and navigate
+
+To make changes, run this from a separate PowerShell window to retrieve your admin token. Paste the printed token into **Unlock**. The desktop app keeps it in memory until you lock or close the window.
 
 ```sh
-python3 ~/sentry-wifi/current/monitor.py --config ~/sentry-wifi/wifi.toml admin-token
+ssh <pi-user>@<pi-wifi-ip> "python3 ~/sentry-wifi/current/monitor.py --config ~/sentry-wifi/wifi.toml admin-token"
 ```
 
-## Desktop views
+Pick Wi-Fi or Ethernet from **Connection profile** at the top. Select a row and choose **Properties…** or double-click the row.
 
-| View | Operation |
-| --- | --- |
-| Connections, Target paths | Review link freshness and the route and outcome for each monitored path. |
-| Monitored targets | Add or edit a host or application. Set its cadence, HTTP expectations, and incident policy. |
-| Sampling and thresholds | Set the connection name, resolver, sampling, retention, baseline, and speed-test limits. |
-| Diagnostics and baselines | See recent checks, baseline windows and speed tests. Request a manual test. |
-| Incidents, Collection gaps | Review history and save closed incident reports to a local file. |
-| Collector services | Start, stop, or restart a configured Pi collector. |
-| Configuration files | Open and validate advanced settings in a TOML editor. |
-| Dashboard data | Configure a separate read-only listener and copy its URL or access token. |
+- **Monitoring** shows connections, target paths, monitored targets, and sampling settings.
+- **Operations** shows incidents, gaps, diagnostics, and collector services. You can request a baseline or speed test and export closed incident reports.
+- **Configuration** contains the advanced TOML editor and dashboard data settings.
 
-Select a record and choose **Properties** or double-click it. Saving validates settings and checks for concurrent edits. Use **Restart changed collectors** to apply edits. Edits to a shared target cover each profile that uses its inventory. Removing a target preserves incident evidence and closes an open incident as a configuration change.
+After saving a target or sampling change, click **Restart changed collectors** to apply it. A shared target affects every profile that uses that inventory. Removing a target preserves incident evidence and closes any open incident for that target as a configuration change.
 
-## Dashboard data listener
+## 3. Publish dashboard data
 
-Under **Configuration → Dashboard data → Properties**, enable the listener, choose a specific Pi IPv4 address and TCP port, and click **Apply**. The default address is `127.0.0.1`. Apply starts or stops the listener immediately and saves the choice across API restarts. If a new address or port is unavailable, the previous listener keeps running. Settings are stored beside the Pi's primary profile in `dashboard-feed.json`.
+1. Open **Configuration → Dashboard data → Properties…** and check **Enable dashboard listener**.
+2. Choose `127.0.0.1` for a tunnel or reverse proxy. Choose the Pi's LAN address for direct access from that LAN. Keep port `8770` unless another port is needed.
+3. If a browser dashboard uses a different origin, enter its exact origin including the port when applicable, such as `https://dashboard.example` or `http://localhost:5173`.
+4. Click **Apply**, then use **Copy URL** and **Copy data token**. Give the dashboard the URL and send the token in its `Authorization: Bearer` header.
 
-The listener provides the existing `/v1/` read-only routes and uses a separate bearer token. Copy the base URL and token with the buttons on the Dashboard data page. If a browser dashboard is served from a different origin, enter its exact origin such as `https://dashboard.example`. The dashboard frontend is served separately. Use a loopback listener with an SSH tunnel or HTTPS reverse proxy for encrypted access. Selecting a LAN address serves HTTP directly on that interface.
+The feed is read-only and uses a separate token from the admin console. **Apply** takes effect immediately. If the new address or port is unavailable, the previous listener keeps running. The Pi saves the choice in `dashboard-feed.json` beside the primary profile.
+
+For a dashboard on the workstation with a loopback listener, forward the feed port through SSH in its own terminal. The dashboard then uses `http://127.0.0.1:8770/v1/` on the workstation. Keep the existing management tunnel on port `8766`.
 
 ```sh
-curl -H "Authorization: Bearer $SENTRY_DASHBOARD_TOKEN" http://127.0.0.1:8770/v1/connections
+ssh -N -L 127.0.0.1:8770:127.0.0.1:8770 <pi-user>@<pi-wifi-ip>
 ```
+
+For encrypted access, use SSH forwarding or an HTTPS reverse proxy in front of the loopback listener. To verify the feed, request `/v1/connections` with the data token. The response lists the connection profiles.

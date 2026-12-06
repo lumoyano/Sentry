@@ -3,6 +3,7 @@
 import argparse
 import http.client
 import queue
+import re
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -11,6 +12,8 @@ from urllib.parse import urlencode
 
 from admin_client import Client
 
+
+SETUP_GUIDE = Path(__file__).resolve().parent / 'docs' / 'ADMIN.md'
 
 PAGES = {
     'Monitoring': ('Connections', 'Target paths', 'Monitored targets', 'Sampling and thresholds'),
@@ -34,6 +37,34 @@ SPEED = (
 
 def _shown(value):
     return '—' if value is None or value == '' else str(value)
+
+
+def _show_guide(view, markdown):
+    default = font.nametofont('TkDefaultFont')
+    view.tag_configure('heading', font='TkHeadingFont', spacing1=9, spacing3=4)
+    view.tag_configure('bold', font=(default.cget('family'), default.cget('size'), 'bold'))
+    view.tag_configure('code', font='TkFixedFont')
+    view.tag_configure('code-block', font='TkFixedFont', lmargin1=14, lmargin2=14)
+    code_block = False
+    for line in markdown.splitlines():
+        if line.startswith('```'):
+            code_block = not code_block
+        elif code_block:
+            view.insert('end', line + '\n', 'code-block')
+        elif line.startswith('#'):
+            view.insert('end', line.lstrip('# ') + '\n', 'heading')
+        else:
+            if line.startswith('- '):
+                line = '• ' + line[2:]
+            for part in re.split(r'(\*\*[^*]+\*\*|`[^`]+`)', line):
+                if part.startswith('**') and part.endswith('**'):
+                    view.insert('end', part[2:-2], 'bold')
+                elif part.startswith('`') and part.endswith('`'):
+                    view.insert('end', part[1:-1], 'code')
+                else:
+                    view.insert('end', part)
+            view.insert('end', '\n')
+    view.configure(state='disabled')
 
 
 class Editor:
@@ -95,6 +126,7 @@ class Desktop:
         self.page = 'Connections'
         self.busy = False
         self.completed = queue.Queue()
+        self.setup_window = None
         root.title('Sentry Administration')
         root.geometry('1060x660')
         root.minsize(760, 460)
@@ -113,6 +145,7 @@ class Desktop:
         self.apply = ttk.Button(toolbar, text='Restart changed collectors', command=self.restart_changed)
         self.apply.pack(side='left', padx=6)
         self.apply.state(['disabled'])
+        ttk.Button(toolbar, text='ⓘ Setup', command=self.show_setup).pack(side='right')
 
         divider = ttk.Panedwindow(root, orient='horizontal')
         divider.grid(row=1, sticky='nsew', padx=5)
@@ -145,8 +178,38 @@ class Desktop:
         ttk.Label(footer, textvariable=self.access_text).pack(side='right')
         ttk.Label(footer, textvariable=self.status).pack(side='left', fill='x', expand=True)
         root.bind('<F5>', lambda _event: self.refresh())
+        root.bind('<F1>', lambda _event: self.show_setup())
         root.after(40, self.receive)
         root.after_idle(self.refresh)
+
+    def show_setup(self):
+        if self.setup_window is not None and self.setup_window.winfo_exists():
+            self.setup_window.deiconify()
+            self.setup_window.lift()
+            self.setup_window.focus_set()
+            return
+        try:
+            guide = SETUP_GUIDE.read_text(encoding='utf-8')
+        except (OSError, UnicodeError) as exc:
+            messagebox.showerror('Sentry setup', f'Could not open the setup guide.\n\n{exc}', parent=self.root)
+            return
+        window = self.setup_window = tk.Toplevel(self.root)
+        window.title('Sentry Setup')
+        window.transient(self.root)
+        window.geometry('720x550')
+        window.minsize(480, 300)
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(0, weight=1)
+
+        view = tk.Text(window, wrap='word', padx=14, pady=10, font='TkDefaultFont', spacing2=3)
+        view.grid(sticky='nsew', padx=(8, 0), pady=(8, 0))
+        scroll = ttk.Scrollbar(window, command=view.yview)
+        scroll.grid(row=0, column=1, sticky='ns', padx=(0, 8), pady=(8, 0))
+        view.configure(yscrollcommand=scroll.set)
+        _show_guide(view, guide)
+        ttk.Button(window, text='Close', command=window.destroy).grid(row=1, columnspan=2, sticky='e', padx=8, pady=8)
+        window.bind('<Escape>', lambda _event: window.destroy())
+        view.focus_set()
 
     def submit(self, job, then, *, editor=None, token=None):
         if self.busy:
