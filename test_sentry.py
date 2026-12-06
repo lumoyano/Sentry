@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
 import bench_host
+import baselines
 import config
 import insights
 import monitor
@@ -68,6 +69,23 @@ class IncidentsTest(unittest.TestCase):
         self.assertEqual(incident['observed_window_s'], 15)
         self.assertEqual(incident['duration_bounds'], {'min_s': 10, 'max_s': 20})
         self.assertIn('Outage duration between adjacent checks: 10.0–20.0 s', report)
+
+    def test_incident_report_lists_gap_and_does_not_call_it_outage_duration(self):
+        with closing(storage.connect(self.path)) as db, db:
+            for at, outcome in [(0, 'pass'), (5, 'fail'), (10, 'fail')]:
+                self.sample(db, at, outcome)
+        storage.initialize(self.path)
+        with closing(storage.connect(self.path)) as db, db:
+            for at, outcome in [(3600, 'pass'), (3605, 'pass')]:
+                storage.add_sample(db, at, {'checks': {'service_1': probes.result(outcome)},
+                                           'missed_rounds': 0}, 2, 2, starting=at == 3600)
+            incident = storage.incidents(db, 1)[0]
+            self.assertEqual(storage.gaps(db, 1)[0]['reason'], 'collector_restart')
+        self.assertIsNone(incident['duration_bounds'])
+        self.assertEqual(incident['collection_gaps'][0]['between_samples_s'], 3590)
+        report = storage._report(incident)
+        self.assertIn('Outage duration is unknown', report)
+        self.assertNotIn('Sampled window:', report)
 
     def test_slow_target_retains_its_own_timestamp_between_polls(self):
         endpoints = [{'name': 'app', 'role': 'service', 'interval_s': 30}]
@@ -349,14 +367,18 @@ class ScheduleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'same IPv4 address'):
                 config.load(path)
 
-    def test_daily_then_hourly_then_triggered_with_shared_speed_cooldown(self):
-        settings = {'baseline_hour': 3, 'hourly_interval_s': 3600, 'hourly_speed': False}
+    def test_daily_window_waits_for_the_full_reporting_period(self):
+        settings = {'baseline_hour': 3, 'baseline_window_min': 30, 'baseline_speed': False,
+                    'hourly_interval_s': 3600, 'hourly_speed': False}
         at = datetime(2026, 12, 6, 3, 15).timestamp()
+        self.assertIsNone(baselines.daily_window(settings, at))
+        window = baselines.daily_window(settings, at + 15 * 60)
+        self.assertEqual(window['slot'], 'window:2026-12-06')
+        self.assertEqual(window['end'] - window['start'], 1800)
         ready = list(monitor.diagnostic_candidates(settings, at, at - 10, None, True))
-        self.assertEqual([item[0] for item in ready], ['baseline', 'hourly', 'triggered'])
-        self.assertEqual(ready[0][1:], ('2026-12-06', None))
+        self.assertEqual([item[0] for item in ready], ['hourly', 'triggered'])
         cooling = list(monitor.diagnostic_candidates(settings, at, at - 10, 'speed_cooldown', True))
-        self.assertEqual(cooling, [('baseline', '2026-12-06', 'speed_cooldown'), ready[1]])
+        self.assertEqual(cooling, [ready[0]])
         self.assertEqual([item[0] for item in monitor.diagnostic_candidates(settings, at, at - 3600, None, False)],
                          ['hourly'])
         later = list(monitor.diagnostic_candidates(settings, at + 3600, at + 3590, None, False))
@@ -371,18 +393,30 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(readings['service_1']['result'], 'skipped')
         probe.assert_not_called()
 
-    def test_daily_baseline_marks_degraded_attempt_and_keeps_medians(self):
-        rounds = [(10 + i, {'web': probes.result('pass', latency_ms=ms)}) for i, ms in enumerate((20, 5, 10))]
-        settings = {'interface': None, 'speed': None, 'configuration_id': 'bench-a'}
-        with patch('probes.check') as probe:
-            _, baseline = monitor.run_diagnostic(settings, 'baseline', rounds, 'no_speed_peer', [])
-        probe.assert_not_called()
-        self.assertTrue(baseline['valid_baseline'])
-        self.assertEqual(baseline['summary']['web'], {'observations': 3, 'passed': 3, 'median_latency_ms': 10})
-        self.assertEqual(baseline['sampled_at'], [storage.utc(at) for at, _ in rounds])
-        rounds[-1][1]['web'] = probes.result('fail', 'timeout')
-        _, baseline = monitor.run_diagnostic(settings, 'baseline', rounds, 'no_speed_peer', [])
-        self.assertFalse(baseline['valid_baseline'])
+    def test_baseline_records_missing_partial_and_degraded_data_without_mixing_routes(self):
+        settings = {'interface': None, 'speed': None, 'configuration_id': 'bench-a', 'interval_s': 5,
+                    'baseline_min_coverage': .8, 'endpoints': [{'name': 'web'}, {'name': 'slow', 'interval_s': 15}]}
+        window = {'kind': 'manual', 'start': 10, 'end': 40}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'temp.sqlite3'
+            storage.initialize(path)
+            with closing(storage.connect(path)) as db, db:
+                self.assertEqual(baselines.evaluate(db, settings, window)['state'], 'missing')
+                for at in range(10, 40, 5):
+                    checks = {'web': probes.result('pass', latency_ms=at, route={'next_hop': '192.0.2.1'})}
+                    if at == 10:
+                        checks['slow'] = probes.result('pass', latency_ms=3)
+                    elif at == 25:
+                        checks['slow'] = probes.result('fail', 'timeout')
+                    storage.add_sample(db, at, {'checks': checks, 'missed_rounds': 0, 'configuration_id': 'bench-a'}, 2, 2)
+                    if at == 15:
+                        self.assertEqual(baselines.evaluate(db, settings, window)['state'], 'partial')
+                report = baselines.evaluate(db, settings, window)
+        self.assertEqual(report['state'], 'degraded')
+        self.assertTrue(report['valid_baseline'])
+        self.assertEqual(report['summary']['slow']['state'], 'degraded')
+        self.assertEqual(report['summary']['web']['paths'][0]['stats_ms']['median'], 22.5)
+        self.assertEqual(report['summary']['web']['paths'][0]['route']['next_hop'], '192.0.2.1')
 
 
 class LiveLoopbackTest(unittest.TestCase):

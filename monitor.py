@@ -2,18 +2,19 @@
 
 import argparse
 import json
+import signal
 import sqlite3
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import median
 from urllib.parse import parse_qs, urlsplit
 
 import config
+import baselines
 import insights
 import probes
 import storage
@@ -106,12 +107,9 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
         latencies = [check['latency_ms'] for check in checks if check['result'] == 'pass' and check['latency_ms'] is not None]
         summary[name] = {'observations': len(checks), 'passed': sum(check['result'] == 'pass' for check in checks),
                          'median_latency_ms': round(median(latencies), 2) if latencies else None}
-    valid_baseline = (kind == 'baseline' and len(readings) == 3 and bool(summary)
-                      and all(item['passed'] == item['observations'] for item in summary.values())
-                      and (speed is None or speed['result'] == 'pass'))
     return time.time(), {'rounds': readings, 'summary': summary, 'speed': speed,
                          'sampled_at': [storage.utc(sample[0]) for sample in samples],
-                         'speed_skip_reason': speed_blocker, 'valid_baseline': valid_baseline,
+                         'speed_skip_reason': speed_blocker,
                          'trigger_endpoints': trigger_endpoints, 'speed_context': speed_context,
                          'configuration_id': settings['configuration_id'], 'program_checks': program_checks}
 
@@ -160,18 +158,34 @@ def queue_speed(settings):
 
 
 def diagnostic_candidates(settings, now, first_round_at, speed_blocker, speed_requested, requested_slot=None):
-    local = datetime.fromtimestamp(now)
     automatic = (settings.get('speed') or {}).get('automatic', True)
     if speed_blocker is None and requested_slot:
         yield 'manual', requested_slot, None
     if first_round_at is not None:
-        first = datetime.fromtimestamp(first_round_at)
-        if local.hour == settings['baseline_hour'] and first.hour == local.hour and first.date() == local.date():
-            yield 'baseline', local.date().isoformat(), speed_blocker if automatic else 'automatic_speed_disabled'
         hourly_slot = int(now // settings['hourly_interval_s'])
         yield 'hourly', str(hourly_slot), speed_blocker if automatic and settings['hourly_speed'] else 'hourly_speed_disabled'
     if automatic and speed_blocker is None and speed_requested:
         yield 'triggered', str(int(now * 1000)), None
+
+
+def run_baseline(settings, window, reason, context, resolver, routes):
+    with closing(storage.connect(settings['database'], read_only=True)) as reader:
+        report = baselines.evaluate(reader, settings, window)
+    _, diagnostics = run_diagnostic(settings, 'baseline_speed', (), reason, [], context, resolver, routes)
+    report.update({key: diagnostics[key] for key in ('speed', 'speed_context', 'speed_skip_reason')})
+    return time.time(), report
+
+
+def baseline_work(db, settings, now):
+    manual = baselines.queued(settings)
+    if manual and manual['end'] <= now:
+        if not storage.has_diagnostic(db, 'baseline', manual['slot']):
+            return manual
+        baselines.request_path(settings).unlink(missing_ok=True)
+    daily = baselines.daily_window(settings, now)
+    if daily and not storage.has_diagnostic(db, 'baseline', daily['slot']):
+        return daily
+    return None
 
 
 def due_endpoints(endpoints, intervals, deadlines, now):
@@ -192,11 +206,14 @@ def collect(settings):
     endpoint_options = {target['name']: target for target in settings['endpoints']}
     exempt_targets = tuple(name for name, target in endpoint_options.items() if not target.get('incident_on_failure', True))
     with collector_lock(path):
-        storage.initialize(path, exempt_targets)
+        storage.initialize(path, exempt_targets, interval)
         with closing(storage.connect(path)) as db, ThreadPoolExecutor(max_workers=8) as probes_pool, \
                 ThreadPoolExecutor(max_workers=1) as diagnostics_pool:
             deadline = time.monotonic()
             missed = 0
+            starting = True
+            recorded_at = storage.latest_sample_time(db)
+            clock_wait = False
             previous = None
             pending = None
             network_identity = None
@@ -221,6 +238,14 @@ def collect(settings):
                 tick_at = deadline + late * interval
                 deadline += (late + 1) * interval
                 missed += late
+                if recorded_at is not None and observed <= recorded_at:
+                    if not clock_wait:
+                        print('Waiting for the wall clock to move beyond the last recorded sample.', flush=True)
+                    clock_wait = True
+                    continue
+                if clock_wait:
+                    print('Wall clock recovered; resuming collection.', flush=True)
+                    clock_wait = False
                 if previous and abs((observed - previous[0]) - (monotonic - previous[1])) > interval:
                     missed = max(1, missed)
                 previous = observed, monotonic
@@ -260,7 +285,7 @@ def collect(settings):
                           'configuration_id': settings['configuration_id']}
                 with db:
                     storage.add_sample(db, observed, sample, settings['failure_confirmations'],
-                                       settings['recovery_confirmations'], intervals)
+                                       settings['recovery_confirmations'], intervals, cadence=interval, starting=starting)
                     if pending and pending[1].done():
                         completed_at, payload = pending[1].result()
                         storage.finish_diagnostic(db, pending[0], completed_at, payload,
@@ -269,6 +294,25 @@ def collect(settings):
                     if monotonic - last_prune >= 60:
                         storage.prune(db, observed - settings['raw_retention_days'] * 86400)
                         last_prune = monotonic
+                starting = False
+                recorded_at = observed
+                if pending is None:
+                    now = time.time()
+                    window = baseline_work(db, settings, now)
+                    if window:
+                        wants_speed = window['speed'] and (window['kind'] == 'manual' or
+                                                            now - window['end'] <= interval * 3)
+                        reason = ('outside_configured_subnet' if not network_ready else
+                                  speed_block_reason(settings, db, now, last_speed)) if wants_speed else 'passive_baseline'
+                        with db:
+                            identifier = storage.begin_diagnostic(db, 'baseline', window['slot'], now, reason is None)
+                        if identifier is not None:
+                            context = {'observed_at': storage.utc(observed), 'checks': checks,
+                                       'connection': connection_state} if reason is None else None
+                            pending = identifier, diagnostics_pool.submit(run_baseline, settings, window, reason,
+                                                                           context, resolver, routes)
+                            if reason is None:
+                                last_speed = now
                 if pending is None and network_ready:
                     now = time.time()
                     blocked = speed_block_reason(settings, db, now, last_speed)
@@ -290,7 +334,7 @@ def collect(settings):
                             if kind == 'manual':
                                 speed_request_path(settings).unlink(missing_ok=True)
                             triggers = sorted(trigger_endpoints) if run_speed else []
-                            samples = tuple(recent_samples) if kind in ('baseline', 'hourly') else ()
+                            samples = tuple(recent_samples) if kind == 'hourly' else ()
                             context = {'observed_at': storage.utc(observed), 'checks': checks,
                                        'connection': connection_state} if run_speed else None
                             pending = identifier, diagnostics_pool.submit(
@@ -414,12 +458,13 @@ def api_handler(settings, included=()):
                 self.send_payload(200, paths_overview(profiles, time.time()))
                 return
             readers = {'/v1/samples': storage.samples, '/v1/incidents': storage.incidents,
-                       '/v1/diagnostics': storage.diagnostics, '/v1/baselines': storage.diagnostics}
+                       '/v1/diagnostics': storage.diagnostics, '/v1/baselines': storage.diagnostics,
+                       '/v1/gaps': storage.gaps}
             views = {'/v1/summary': insights.recent_summary, '/v1/baseline-comparison': insights.baseline_comparison,
                      '/v1/neighbors': insights.recent_neighbors}
             segments = route.strip('/').split('/')
             report = len(segments) == 4 and segments[:2] == ['v1', 'incidents'] and segments[3] == 'report'
-            if route not in ('/v1/status', '/v1/speed') and route not in readers and route not in views and not report:
+            if route not in ('/v1/status', '/v1/speed', '/v1/baseline-status') and route not in readers and route not in views and not report:
                 self.send_payload(404, {'error': 'not_found'})
                 return
             try:
@@ -452,16 +497,18 @@ def api_handler(settings, included=()):
                         payload = profile_status(db, time.time(), profile)
                     elif route == '/v1/speed':
                         payload = speed_status(db, time.time(), profile, limit)
+                    elif route == '/v1/baseline-status':
+                        payload = {'queued': baselines.queued(profile), 'recent': storage.diagnostics(db, 3, baseline_only=True)}
                     elif route in views:
                         payload = views[route](db, time.time(), profile)
                     elif report:
-                        row = db.execute('SELECT report FROM incidents WHERE id=?', (identifier,)).fetchone()
-                        if row is None:
+                        incident = storage.incident_report(db, identifier)
+                        if incident is None:
                             self.send_payload(404, {'error': 'incident_not_found'})
-                        elif row['report'] is None:
+                        elif incident['status'] == 'open':
                             self.send_payload(409, {'error': 'incident_still_open'})
                         else:
-                            self.send_payload(200, row['report'], 'text/markdown')
+                            self.send_payload(200, storage._report(incident), 'text/markdown')
                         return
                     else:
                         name = route.removeprefix('/v1/')
@@ -481,6 +528,10 @@ def main():
     subcommands = parser.add_subparsers(dest='command', required=True)
     subcommands.add_parser('collect')
     subcommands.add_parser('request-speed')
+    baseline = subcommands.add_parser('request-baseline')
+    baseline.add_argument('--minutes', type=int)
+    baseline.add_argument('--fresh', action='store_true', help='collect the window starting now')
+    baseline.add_argument('--speed', action='store_true', help='include one budgeted speed measurement')
     serve = subcommands.add_parser('serve')
     serve.add_argument('--port', type=int, default=8765)
     serve.add_argument('--include', type=Path, action='append', default=[], help='also expose this connection config')
@@ -488,9 +539,15 @@ def main():
     try:
         settings = config.load(options.config)
         if options.command == 'collect':
+            signal.signal(signal.SIGTERM, _stop)
             collect(settings)
         elif options.command == 'request-speed':
             queue_speed(settings)
+        elif options.command == 'request-baseline':
+            minutes = options.minutes if options.minutes is not None else settings['baseline_window_min']
+            if not 10 <= minutes <= 60:
+                raise ValueError('Baseline window must be 10–60 minutes')
+            baselines.queue(settings, minutes, options.fresh, options.speed)
         else:
             included = [config.load(path) for path in options.include]
             with ThreadingHTTPServer(('127.0.0.1', options.port), api_handler(settings, included)) as server:
@@ -500,6 +557,10 @@ def main():
         return
     except (ValueError, OSError, sqlite3.Error) as exc:
         parser.exit(1, f'Sentry: {exc}\n')
+
+
+def _stop(_signum, _frame):
+    raise KeyboardInterrupt
 
 
 if __name__ == '__main__':

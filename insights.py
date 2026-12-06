@@ -5,6 +5,7 @@ from math import ceil
 from statistics import median
 
 from storage import utc
+from baselines import route_key
 import telemetry
 
 
@@ -50,6 +51,7 @@ def recent_summary(db, now, settings):
             traffic.append(connection['traffic'])
 
     targets = {}
+    latest_routes = {}
     for name, readings in checks.items():
         passed = sum(reading['result'] == 'pass' for reading in readings)
         failed = sum(reading['result'] == 'fail' for reading in readings)
@@ -63,6 +65,11 @@ def recent_summary(db, now, settings):
             'median_latency_ms': round(median(latencies), 2) if latencies else None,
             'p95_latency_ms': latencies[ceil(len(latencies) * 0.95) - 1] if latencies else None,
         }
+        current_path = route_key(readings[0]) if readings else (None, None)
+        same_path = [reading['latency_ms'] for reading in readings if reading['result'] == 'pass'
+                     and reading['latency_ms'] is not None and route_key(reading) == current_path]
+        latest_routes[name] = {'destination_ipv4': current_path[0], 'next_hop': current_path[1],
+                               'median_latency_ms': round(median(same_path), 2) if same_path else None}
     connection = {**telemetry.identity(settings),
                   'signal_samples': len(signals), 'min_signal_dbm': min(signals.values()) if signals else None,
                   'median_signal_dbm': median(signals.values()) if signals else None,
@@ -73,7 +80,7 @@ def recent_summary(db, now, settings):
     return {'window_s': WINDOW_S, 'from': utc(start), 'through': utc(now), 'rounds': len(rows),
             'latest_at': utc(rows[0]['observed_at']) if rows else None,
             'stale': not rows or now - rows[0]['observed_at'] >= settings['interval_s'] * 3,
-            'missed_rounds': missed, 'targets': targets, 'connection': connection}
+            'missed_rounds': missed, 'targets': targets, 'latest_routes': latest_routes, 'connection': connection}
 
 
 def _recent_speed(db, now, speed, configuration_id):
@@ -94,26 +101,45 @@ def _recent_speed(db, now, speed, configuration_id):
 def baseline_comparison(db, now, settings):
     recent = recent_summary(db, now, settings)
     configuration_id = settings['configuration_id']
-    row = db.execute(
+    rows = db.execute(
         "SELECT id,completed_at,payload FROM diagnostics WHERE kind='baseline' AND completed_at<=? "
         "AND json_extract(payload, '$.valid_baseline')=1 AND " + SAME_CONFIGURATION +
-        ' ORDER BY completed_at DESC,id DESC LIMIT 1', (now, configuration_id, configuration_id),
-    ).fetchone()
+        ' ORDER BY completed_at DESC,id DESC LIMIT 32', (now, configuration_id, configuration_id),
+    ).fetchall()
+    references = [(row, json.loads(row['payload'])) for row in rows]
     speed = settings['speed']
     recent_speed = _recent_speed(db, now, speed, configuration_id)
-    baseline = json.loads(row['payload']) if row else {}
     targets = {}
-    for name, reading in recent['targets'].items():
+    for name, reading in recent['latest_routes'].items():
         current = reading['median_latency_ms']
-        previous = baseline.get('summary', {}).get(name, {}).get('median_latency_ms')
-        targets[name] = {'recent_median_ms': current, 'baseline_median_ms': previous,
-                         'delta_ms': _difference(current, previous)}
-    baseline_speed = baseline.get('speed') or {}
+        key = reading['destination_ipv4'], reading['next_hop']
+        reference = None
+        for row, baseline in references:
+            entry = baseline.get('summary', {}).get(name, {})
+            if 'paths' in entry:
+                path = next((item for item in entry['paths'] if item['state'] == 'usable' and
+                             (item['route']['destination_ipv4'], item['route']['next_hop']) == key), None)
+                if path is not None:
+                    reference = (row['id'], path['median_latency_ms'], path['stats_ms']['p95'])
+                    break
+            elif key == (None, None) and entry:
+                reference = (row['id'], entry.get('median_latency_ms'), None)
+                break
+        identifier, previous, p95 = reference or (None, None, None)
+        targets[name] = {'recent_median_ms': current, 'baseline_id': identifier, 'baseline_median_ms': previous,
+                         'baseline_p95_ms': p95, 'delta_ms': _difference(current, previous),
+                         'recent_median_above_baseline_p95': current > p95 if current is not None and p95 is not None else None}
     baseline_mbps = None
-    if speed and baseline_speed.get('complete') and baseline_speed['bytes'] == speed['bytes']:
-        baseline_mbps = baseline_speed['mbps']
+    if speed:
+        for _, baseline in references:
+            baseline_speed = baseline.get('speed') or {}
+            if baseline_speed.get('complete') and baseline_speed['bytes'] == speed['bytes'] and (
+                    recent_speed is None or route_key(baseline_speed) == route_key(recent_speed)):
+                baseline_mbps = baseline_speed['mbps']
+                break
+    latest = rows[0] if rows else None
     return {
-        'baseline': {'id': row['id'], 'completed_at': utc(row['completed_at'])} if row else None,
+        'baseline': {'id': latest['id'], 'completed_at': utc(latest['completed_at'])} if latest else None,
         'recent': {'window_s': WINDOW_S, 'latest_at': recent['latest_at'], 'stale': recent['stale']},
         'targets': targets,
         'speed': {'window_s': SPEED_WINDOW_S, 'recent': recent_speed, 'baseline_mbps': baseline_mbps,

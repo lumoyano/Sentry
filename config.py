@@ -46,7 +46,8 @@ def load(path):
     unknown = set(raw) - {
         'database', 'interface', 'interval_s', 'probe_timeout_s', 'latency_threshold_ms',
         'failure_confirmations', 'recovery_confirmations', 'raw_retention_days',
-        'hourly_interval_s', 'hourly_speed', 'baseline_hour', 'endpoints', 'speed',
+        'hourly_interval_s', 'hourly_speed', 'baseline_hour', 'baseline_window_min', 'baseline_min_coverage',
+        'baseline_speed', 'endpoints', 'speed',
         'connection_name', 'connection_medium', 'record_ssid', 'dns_server',
         'required_ipv4_subnet', 'allowed_ipv4_subnets', 'endpoints_file', 'endpoint_intervals', 'route_anchor',
     }
@@ -89,6 +90,8 @@ def load(path):
         raise ValueError('database must be a file path')
     if type(raw.get('hourly_speed', False)) is not bool:
         raise ValueError('hourly_speed must be true or false')
+    if type(raw.get('baseline_speed', False)) is not bool:
+        raise ValueError('baseline_speed must be true or false')
     endpoints = raw.get('endpoints', [])
     if not isinstance(endpoints, list):
         raise ValueError('endpoints must be an array of tables')
@@ -177,8 +180,8 @@ def load(path):
             'confirmations': _number(speed, 'confirmations', 2, 2, 10, (int,)),
             'automatic': speed.get('automatic', True),
         }
-    if raw.get('hourly_speed') and speed is None:
-        raise ValueError('hourly_speed requires a speed peer')
+    if (raw.get('hourly_speed') or raw.get('baseline_speed')) and speed is None:
+        raise ValueError('Scheduled speed measurements require a speed peer')
     passive_endpoints = [{key: value for key, value in endpoint.items()
                          if not key.startswith('hourly_') and key not in ('incident_on_failure', 'label')}
                          for endpoint in endpoints]
@@ -201,4 +204,7 @@ def load(path):
         'hourly_interval_s': _number(raw, 'hourly_interval_s', 3600, 60, 86400, (int,)),
         'hourly_speed': raw.get('hourly_speed', False), 'speed': speed,
         'baseline_hour': _number(raw, 'baseline_hour', 3, 0, 23, (int,)),
+        'baseline_window_min': _number(raw, 'baseline_window_min', 30, 10, 60, (int,)),
+        'baseline_min_coverage': _number(raw, 'baseline_min_coverage', .8, .5, 1, (int, float)),
+        'baseline_speed': raw.get('baseline_speed', False),
     }

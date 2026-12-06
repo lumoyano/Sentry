@@ -12,7 +12,7 @@ For independent host and application schedules, passive Wi-Fi telemetry, manual 
 | --- | --- |
 | Every 5 seconds | Check Ethernet carrier, when configured, then reach the configured gateway, uplink, and services. Record result, latency, and any failed or skipped checks. A successful check above the configured latency threshold can trigger a speed measurement. |
 | Once per hour | Summarize three consecutive regular rounds. An endpoint with an opt-in `hourly_url` gets one bounded functional HTTP request. An hourly speed measurement is opt-in separately. |
-| Once a day | During the configured hour in the Pi’s local time, summarize three consecutive regular rounds from that hour. The default window is 03:00–03:59 local time. Record an optional speed measurement when the shared budget permits it. A baseline with three passing rounds and no speed measurement is usable for latency. If an attempted speed measurement fails, the baseline stays visible as unusable. |
+| Once a day | Summarize regular observations from 03:00–03:30 in the Pi’s local time by target and path. Keep missing, partial, and degraded windows visible. A speed transfer is opt-in and shares the existing speed budget. |
 
 Sentry only contacts configured targets. The default latency trigger is 250 ms. Speed measurements are opt-in. Each reads up to 2 MiB by default from the configured HTTP peer, with an eight-second deadline. Triggered, hourly, and baseline speed tests share a five-minute default cooldown and a maximum of 12 attempts in any 24 hours, including interrupted attempts. At default settings that allows up to 24 MiB of measured payload per day, plus protocol overhead. `/v1/status` shows the budget when a speed peer is enabled. A pending or open speed incident gets follow-up measurements when the budget allows, even if endpoint latency returns to normal. Raw rounds and non-baseline diagnostics are retained for about seven days by default. Baselines and incident reports are retained.
 
@@ -43,8 +43,9 @@ The collector is the only writer. Keep `config.toml` and `.state/` private and u
 | `/v1/samples` | Recent timestamped rounds with per-target state, latency, reason, slow endpoints, and missed-round count. |
 | `/v1/summary` | The last five minutes per target, including passes, attempts, failures, skips, unavailable results, median and 95th-percentile latency, and recorded missed rounds. Latency statistics use successful measurements. |
 | `/v1/diagnostics` | Triggered, hourly, and baseline test results. Hourly records include `program_checks` for endpoints with functional checks. A record without a completion timestamp was started but has not produced a result. |
-| `/v1/baselines` | Daily baseline attempts and whether they are usable. |
-| `/v1/baseline-comparison` | Recent five-minute median latency versus the latest usable morning baseline. If comparable data exists, also compare the most recent completed non-baseline download in the last 24 hours. Missing comparisons have `null` deltas. |
+| `/v1/baselines` | Daily and manual baseline windows, coverage, pass/fail counts, and latency percentiles. |
+| `/v1/baseline-comparison` | Recent five-minute median latency against the latest usable baseline per target and path, including its measured 95th percentile. |
+| `/v1/gaps` | Observed intervals between saved samples where collection was interrupted. |
 | `/v1/incidents` | Open and closed incidents with IDs, start and end, evidence, and coverage. |
 | `/v1/incidents/1/report` | Markdown report for closed incident `1`. Use the actual ID from `/v1/incidents`. |
 

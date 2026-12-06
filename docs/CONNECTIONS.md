@@ -87,4 +87,20 @@ python3 monitor.py --config wifi.toml serve --include ethernet.toml --port 8766
 
 Run the lines in separate shells. From the daily PC, forward `8766` to the Pi’s loopback over its Wi-Fi SSH address. Use `/v1/connections` for the overview, `/v1/summary?profile=wlan0` for home Wi-Fi, and `/v1/incidents?profile=eth0` for the bench. A report ID belongs to its own profile.
 
-Incident reports show the sampled window. If adjacent observations bracket the failure and recovery, they also show the range of possible duration. A collector gap, intermittent recovery, or a sparse speed test can leave that range unavailable. The incident clock describes what Sentry observed while it was running.
+Incident reports show the sampled window when coverage is continuous. When a collector gap crosses an incident, the report shows its last and next saved samples and labels the outage duration unknown. `/v1/gaps?profile=eth0` lists those interruptions independently of incidents. If adjacent observations bracket the failure and recovery, reports include a possible duration range.
+
+## Daily and manual baselines
+
+The daily baseline uses stored samples between 03:00 and 03:30 in the Pi’s local time. `baseline_window_min` controls the length. `baseline_min_coverage` sets the minimum fraction of scheduled checks that actually ran. A target or route with too few observations stays visible as insufficient. A well-observed sequence with failures is recorded as degraded. An empty window is missing. The comparison uses the latest usable reference separately for each measured route, so a failed morning leaves the previous usable reference available. Latency comparisons use the observed median and 95th percentile. They do not change the incident thresholds.
+
+Queue a manual baseline from the most recent 30 minutes of already-recorded data:
+
+```sh
+python3 monitor.py --config wifi.toml request-baseline --minutes 30
+```
+
+Use `--fresh` to start a new window at request time. Use `--speed` to request one optional bounded transfer when the window closes. Daily speed testing is controlled separately by `baseline_speed` and is off by default. Late processing of a missed daily window cannot create a speed reading for the past. See `/v1/baseline-status` for requests and `/v1/baselines` for completed windows.
+
+## Keep Sentry running on the Pi
+
+The supervised home deployment links `~/sentry-wifi/current` to a tested release and installs the units from `deploy/systemd/` in `~/.config/systemd/user/`. The units run as the existing Pi user. Enable user lingering for boot startup, then enable `sentry@wifi.service`, `sentry@home-ethernet.service`, and `sentry-api.service`. The API binds to loopback on port 8766. Existing configuration and SQLite state stay outside the release directory. Use `systemctl --user status sentry@wifi sentry@home-ethernet sentry-api` to check health and `journalctl --user -u sentry@wifi` to read logs.

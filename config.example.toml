@@ -18,7 +18,10 @@ recovery_confirmations = 2
 raw_retention_days = 7
 hourly_interval_s = 3600
 hourly_speed = false
-baseline_hour = 3 # Pi local time. Runs during this hour only.
+baseline_hour = 3 # Pi local start time.
+baseline_window_min = 30
+baseline_min_coverage = 0.8
+baseline_speed = false
 
 [[endpoints]]
 name = "gateway"

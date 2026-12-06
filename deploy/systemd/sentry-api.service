@@ -1,0 +1,13 @@
+[Unit]
+Description=Sentry home API
+
+[Service]
+Type=simple
+WorkingDirectory=%h/sentry-wifi/current
+ExecStart=/usr/bin/python3 -u monitor.py --config %h/sentry-wifi/wifi.toml serve --include %h/sentry-wifi/home-ethernet.toml --port 8766
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=default.target

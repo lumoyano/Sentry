@@ -12,6 +12,11 @@ CREATE TABLE IF NOT EXISTS samples (
     id INTEGER PRIMARY KEY, observed_at REAL NOT NULL, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS samples_time ON samples(observed_at);
+CREATE TABLE IF NOT EXISTS collection_gaps (
+    started_at REAL NOT NULL, ended_at REAL NOT NULL, reason TEXT NOT NULL,
+    PRIMARY KEY (started_at,ended_at)
+);
+CREATE INDEX IF NOT EXISTS collection_gaps_end ON collection_gaps(ended_at);
 CREATE TABLE IF NOT EXISTS latest_checks (
     name TEXT PRIMARY KEY, observed_at REAL NOT NULL, reading TEXT NOT NULL, configuration_id TEXT
 );
@@ -48,12 +53,19 @@ def connect(path, read_only=False):
     return db
 
 
-def initialize(path, exempt_targets=()):
+def initialize(path, exempt_targets=(), interval=5):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as db, db:
         db.executescript(SCHEMA)
+        if db.execute('PRAGMA user_version').fetchone()[0] < 1:
+            db.execute('INSERT OR IGNORE INTO collection_gaps SELECT previous,observed_at,? FROM '
+                       '(SELECT observed_at,lag(observed_at) OVER (ORDER BY id) AS previous FROM samples) '
+                       'WHERE observed_at-previous>?', ('historical_sample_gap', interval * 1.5))
+            db.execute('PRAGMA user_version=1')
         db.execute('DELETE FROM tracking')
         db.execute('DELETE FROM latest_checks')
+        db.execute("UPDATE diagnostics SET kind='baseline_interrupted', slot=slot || ':' || id "
+                   "WHERE kind='baseline' AND completed_at IS NULL")
         db.execute("UPDATE incidents SET coverage = 'incomplete' WHERE ended_at IS NULL")
         if exempt_targets:
             placeholders = ','.join('?' for _ in exempt_targets)
@@ -65,7 +77,7 @@ def initialize(path, exempt_targets=()):
                 _close(db, row['id'], stopped, reason)
 
 
-def _incident(row):
+def _incident(row, db=None):
     end = row['ended_at']
     opening = json.loads(row['opening'])
     recovery = json.loads(row['recovery']) if row['recovery'] else None
@@ -78,13 +90,21 @@ def _incident(row):
         last_fail = recovery['first'].get('previous_at')
         if last_pass is not None and last_fail is not None and last_pass <= row['started_at'] <= last_fail <= end:
             bounds = {'min_s': round(last_fail - row['started_at'], 3), 'max_s': round(end - last_pass, 3)}
-    return {
+    incident = {
         'id': row['id'], 'kind': row['kind'], 'target': row['target'],
         'status': 'open' if end is None else 'closed', 'started_at': utc(row['started_at']),
         'ended_at': None if end is None else utc(end), 'coverage': row['coverage'],
         'observed_window_s': None if end is None or closure_reason else round(max(0, end - row['started_at']), 3),
         'duration_bounds': bounds, 'opening': opening, 'recovery': recovery, 'closure_reason': closure_reason,
     }
+    if db is not None:
+        incident['collection_gaps'] = [
+            _gap(gap) for gap in db.execute('SELECT * FROM collection_gaps WHERE ended_at>? AND started_at<? '
+                                          'ORDER BY started_at LIMIT 30', (row['started_at'], end if end is not None else time.time()))
+        ]
+        if incident['collection_gaps']:
+            incident['duration_bounds'] = None
+    return incident
 
 
 def _report(incident):
@@ -96,15 +116,21 @@ def _report(incident):
     ]
     if incident['closure_reason']:
         lines.append('- Closed because incident tracking was disabled for this target. Recovery time is unknown.')
+    elif incident['coverage'] == 'incomplete' or incident.get('collection_gaps'):
+        lines.append('- Evidence span includes an observation gap. Outage duration is unknown.')
     else:
         lines.append(f"- Sampled window: {incident['observed_window_s']} s")
-    if bounds := incident['duration_bounds']:
+    if (bounds := incident['duration_bounds']) and not incident.get('collection_gaps'):
         lines.append(f"- Outage duration between adjacent checks: {bounds['min_s']}–{bounds['max_s']} s")
     else:
         lines.append('- Outage duration range: unavailable from the recorded observations')
     if not incident['closure_reason']:
         lines.extend(['', 'Start and end are the first failed and first recovered observations that were confirmed.',
                       'The actual changes can fall between polls. A sampled window can span observation gaps.'])
+    if gaps := incident.get('collection_gaps'):
+        lines.extend(['', '## Collection gaps', '', 'Sentry has no observations between these samples.'])
+        for gap in gaps:
+            lines.append(f"- {gap['last_sample_at']} to {gap['next_sample_at']} · {gap['reason']}")
     lines.extend(['', '## Evidence', ''])
     for label, evidence in [('Opening', incident['opening']), ('Recovery', incident['recovery'])]:
         if evidence is None:
@@ -139,7 +165,7 @@ def _report(incident):
 def _close(db, incident_id, at, recovery):
     db.execute('UPDATE incidents SET ended_at=?, recovery=? WHERE id=?', (at, recovery, incident_id))
     row = db.execute('SELECT * FROM incidents WHERE id=?', (incident_id,)).fetchone()
-    db.execute('UPDATE incidents SET report=? WHERE id=?', (_report(_incident(row)), incident_id))
+    db.execute('UPDATE incidents SET report=? WHERE id=?', (_report(_incident(row, db)), incident_id))
 
 
 def track(db, kind, target, at, reading, count_to_open, count_to_close, context=None, previous=None):
@@ -194,9 +220,14 @@ def attention(reading):
     return reading.get('incident_on_failure', True) and reading['result'] in ('fail', 'unavailable')
 
 
-def add_sample(db, at, payload, confirmations, recoveries, intervals=None):
+def add_sample(db, at, payload, confirmations, recoveries, intervals=None, *, cadence=5, starting=False):
     intervals = intervals or {}
-    if payload['missed_rounds']:
+    last = db.execute('SELECT observed_at FROM samples ORDER BY id DESC LIMIT 1').fetchone()
+    gap = last and at - last['observed_at'] > cadence * 1.5
+    if gap:
+        db.execute('INSERT OR IGNORE INTO collection_gaps VALUES (?,?,?)',
+                   (last['observed_at'], at, 'collector_restart' if starting else 'missed_samples'))
+    if payload['missed_rounds'] or gap:
         note_gap(db)
     configuration_id = payload.get('configuration_id')
     prior = _latest_checks(db, configuration_id)
@@ -206,7 +237,7 @@ def add_sample(db, at, payload, confirmations, recoveries, intervals=None):
         if not reading.get('incident_on_failure', True):
             continue
         previous = prior.get(name)
-        if previous and (payload['missed_rounds'] or not 0 < at - previous[0] <= 1.5 * intervals.get(name, 5)):
+        if previous and (payload['missed_rounds'] or gap or not 0 < at - previous[0] <= 1.5 * intervals.get(name, 5)):
             previous = None
         track(db, 'unreachable', name, at, reading, confirmations, recoveries, context, previous)
     db.executemany('INSERT OR REPLACE INTO latest_checks VALUES (?,?,?,?)',
@@ -262,7 +293,26 @@ def samples(db, limit):
 
 
 def incidents(db, limit):
-    return [_incident(row) for row in db.execute('SELECT * FROM incidents ORDER BY id DESC LIMIT ?', (limit,))]
+    return [_incident(row, db) for row in db.execute('SELECT * FROM incidents ORDER BY id DESC LIMIT ?', (limit,))]
+
+
+def _gap(row):
+    return {'last_sample_at': utc(row['started_at']), 'next_sample_at': utc(row['ended_at']),
+            'between_samples_s': round(row['ended_at'] - row['started_at'], 3), 'reason': row['reason']}
+
+
+def gaps(db, limit):
+    return [_gap(row) for row in db.execute('SELECT * FROM collection_gaps ORDER BY ended_at DESC LIMIT ?', (limit,))]
+
+
+def latest_sample_time(db):
+    row = db.execute('SELECT observed_at FROM samples ORDER BY id DESC LIMIT 1').fetchone()
+    return row['observed_at'] if row else None
+
+
+def incident_report(db, identifier):
+    row = db.execute('SELECT * FROM incidents WHERE id=?', (identifier,)).fetchone()
+    return _incident(row, db) if row else None
 
 
 def status(db, now, stale_seconds, endpoints, configuration_id=None):
