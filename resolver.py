@@ -31,7 +31,7 @@ def _skip_name(packet, offset):
     raise DNSError('dns_invalid_reply')
 
 
-def parse_reply(packet, identifier, question):
+def parse_reply(packet, identifier, question, *, all_addresses=False):
     if len(packet) < 12:
         raise DNSError('dns_invalid_reply')
     response_id, flags, questions, answers, _, _ = struct.unpack_from('!6H', packet)
@@ -45,6 +45,7 @@ def parse_reply(packet, identifier, question):
     if flags & 0xf:
         raise DNSError('dns_server_error')
     ttl_limit = 300
+    addresses = set()
     for _ in range(answers):
         offset = _skip_name(packet, offset)
         if offset + 10 > len(packet):
@@ -55,8 +56,13 @@ def parse_reply(packet, identifier, question):
             raise DNSError('dns_invalid_reply')
         ttl_limit = min(ttl_limit, ttl)
         if kind == record_class == 1 and count == 4:
-            return socket.inet_ntoa(packet[offset:offset + count]), ttl_limit
+            address = socket.inet_ntoa(packet[offset:offset + count])
+            if not all_addresses:
+                return address, ttl_limit
+            addresses.add(address)
         offset += count
+    if addresses:
+        return sorted(addresses), ttl_limit
     raise DNSError('dns_no_ipv4')
 
 
@@ -105,7 +111,15 @@ class Resolver:
         self.cache[host] = (time.monotonic() + ttl, address, None)
         return address
 
-    def _query(self, host, timeout):
+    def resolve_all_ipv4(self, host, timeout):
+        try:
+            return self._query(host.rstrip('.').lower(), timeout, all_addresses=True)[0]
+        except TimeoutError as exc:
+            raise DNSError('dns_timeout') from exc
+        except OSError as exc:
+            raise DNSError('dns_unavailable') from exc
+
+    def _query(self, host, timeout, *, all_addresses=False):
         identifier = secrets.randbelow(65536)
         question = _question(host)
         query = struct.pack('!6H', identifier, 0x0100, 1, 0, 0, 0) + question
@@ -118,4 +132,4 @@ class Resolver:
             sock.settimeout(timeout)
             sock.connect((self.server, 53))
             sock.sendall(query)
-            return parse_reply(sock.recv(512), identifier, question)
+            return parse_reply(sock.recv(512), identifier, question, all_addresses=all_addresses)

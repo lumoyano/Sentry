@@ -29,3 +29,29 @@ Choose one known destination beyond the network boundary you want to check. Trac
 The JSON uses `schema_version` 1 and includes the same check outcomes as the text output, plus structured routes, per-stage timings when available, and raw interface counters. Both commands exit successfully when they can produce a report, even if the destination is unreachable. Consumers should read the individual check results.
 
 For a bench rehearsal, run a check against the Windows service with it up, repeat with the service stopped, then unplug Ethernet and repeat over the Wi-Fi SSH session. Keep the same test URL. The expected sequence is HTTP 200, TCP failure with carrier still up, then carrier down with outbound checks skipped.
+
+### Wi-Fi, nearby devices, and data exports
+
+```sh
+python3 monitor.py wifi-survey --interface wlan0
+python3 monitor.py wifi-survey --interface wlan0 --refresh
+python3 monitor.py local-devices --interface eth0 > neighbors-before.json
+python3 monitor.py local-devices --interface eth0 > neighbors-after.json
+python3 monitor.py compare-snapshots neighbors-before.json neighbors-after.json
+```
+
+The Wi-Fi survey shows the current association and cached access points with signal, channel, frequency, and security. Driver counters include transmit retries, transmit failures, and beacon loss when available. Missing counters are `null`. A refresh explicitly asks NetworkManager for a scan and can briefly compete with management traffic on the same radio. [NetworkManager Wi-Fi commands](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/nmcli.html)
+
+`local-devices` reads the current IPv4 neighbor cache. Entries are partial and may be stale. Comparing snapshots shows which IPv4 addresses appeared or disappeared from that cache. Use `network-check --json` to save a named before/after pair for a link or service, then use the same `compare-snapshots` command to see changed fields. Files belong to the operator and can be discarded after use.
+
+### Compare DNS and measure a local link
+
+```sh
+python3 monitor.py compare-dns --interface eth0 service.example 192.0.2.53 192.0.2.54
+python3 monitor.py lan-throughput --interface eth0 192.0.2.20
+python3 monitor.py lan-throughput --interface eth0 --download 192.0.2.20
+```
+
+DNS comparison makes one IPv4 query per eligible resolver and returns the IPv4 answer sets, per-resolver elapsed times, and errors. Different valid answer sets can occur with load balancing or split DNS. Throughput requires `iperf3` on the Pi and a listening server at the chosen on-link peer. The command uses one TCP stream, requests four seconds at up to 10 Mbps, and applies a 10-second process deadline. Use the result as a bounded throughput check. [iperf3 options](https://software.es.net/iperf/invoking.html)
+
+`/v1/summary` includes `icmp_quality` for ping targets. No-echo rate uses attempted probes. Median absolute RTT change uses adjacent successful readings on the same path at the target's cadence. `/v1/baseline-comparison` exposes `suggested_latency_review_ms` when the matching healthy baseline has at least 20 latency readings. The value is p95 plus the difference between p95 and median. It is a starting point for review and leaves configured alert settings alone.

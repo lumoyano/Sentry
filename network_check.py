@@ -23,10 +23,10 @@ LLDP_FIELDS = 'DEVICE,CHASSIS-ID,PORT-ID,SYSTEM-NAME,IEEE-802-1-PVID'
 TRACE_HOPS = 12
 
 
-def _nmcli(*args):
+def _nmcli(*args, timeout=TIMEOUT):
     try:
         response = subprocess.run(['nmcli', '-t', *args], capture_output=True, text=True,
-                                  errors='replace', timeout=TIMEOUT, env={**os.environ, 'LC_ALL': 'C'})
+                                  errors='replace', timeout=timeout, env={**os.environ, 'LC_ALL': 'C'})
     except (OSError, subprocess.TimeoutExpired):
         return None
     return response.stdout if response.returncode == 0 else None

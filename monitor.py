@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import config
 import baselines
 import admin_console
+import field_tools
 import insights
 import network_check
 import probes
@@ -569,6 +570,21 @@ def main():
         command.add_argument('--json', action='store_true', help='print the machine-readable report')
         command.add_argument('target', help='IPv4 address or DNS name' if command is trace else
                              'IPv4 address, DNS name, or HTTP/HTTPS URL')
+    wifi = subcommands.add_parser('wifi-survey', help='show Wi-Fi association and nearby access points as JSON')
+    wifi.add_argument('--refresh', action='store_true', help='request a fresh Wi-Fi scan')
+    devices = subcommands.add_parser('local-devices', help='show current IPv4 neighbors without probing them')
+    dns = subcommands.add_parser('compare-dns', help='query exactly two named IPv4 resolvers on one interface')
+    dns.add_argument('name', help='DNS name to look up')
+    dns.add_argument('servers', nargs=2, metavar='SERVER', help='IPv4 DNS servers')
+    throughput = subcommands.add_parser('lan-throughput', help='run a bounded TCP iperf3 test to one on-link peer')
+    throughput.add_argument('target', help='on-link IPv4 iperf3 peer')
+    throughput.add_argument('--port', type=int, default=5201)
+    throughput.add_argument('--download', action='store_true', help='reverse the transfer direction')
+    for command in (wifi, devices, dns, throughput):
+        command.add_argument('--interface', required=True)
+    compare = subcommands.add_parser('compare-snapshots', help='compare two saved JSON checks or neighbor lists')
+    compare.add_argument('before', type=Path)
+    compare.add_argument('after', type=Path)
     baseline = subcommands.add_parser('request-baseline')
     baseline.add_argument('--minutes', type=int)
     baseline.add_argument('--fresh', action='store_true', help='collect the window starting now')
@@ -583,6 +599,15 @@ def main():
             report = network_check.run(options.interface, options.target, port=getattr(options, 'tcp_port', None),
                                        dns_server=options.dns_server, trace=options.command == 'trace-path')
             print(network_check.render(report, as_json=options.json))
+            return
+        field_commands = {
+            'wifi-survey': field_tools.wifi_survey, 'local-devices': field_tools.local_devices,
+            'compare-dns': field_tools.compare_dns, 'lan-throughput': field_tools.throughput,
+            'compare-snapshots': field_tools.compare_snapshots,
+        }
+        if options.command in field_commands:
+            arguments = {name: value for name, value in vars(options).items() if name not in ('command', 'config')}
+            print(json.dumps(field_commands[options.command](**arguments), indent=2, ensure_ascii=True))
             return
         settings = config.load(options.config)
         if options.command == 'collect':

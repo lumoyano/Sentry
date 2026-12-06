@@ -1,6 +1,7 @@
 """Read-only views derived from observations already saved in SQLite."""
 
 import json
+from collections import defaultdict
 from math import ceil
 from statistics import median
 
@@ -12,6 +13,33 @@ import telemetry
 WINDOW_S = 300
 SPEED_WINDOW_S = 86400
 SAME_CONFIGURATION = "coalesce(json_extract(payload, '$.configuration_id'), ?)=?"
+
+
+def _icmp_quality(samples, cadence):
+    paths = defaultdict(list)
+    changes = defaultdict(list)
+    previous = None
+    for timestamp, reading in samples:
+        path = route_key(reading)
+        paths[path].append(reading)
+        latency = reading['latency_ms'] if reading['result'] == 'pass' else None
+        if latency is not None and previous:
+            then, prior_path, prior_latency = previous
+            if path == prior_path and 0 < timestamp - then <= 1.5 * cadence:
+                changes[path].append(abs(latency - prior_latency))
+        previous = (timestamp, path, latency) if latency is not None else None
+    quality = []
+    for path, readings in paths.items():
+        attempted = sum(item['result'] in ('pass', 'fail') for item in readings)
+        failed = sum(item['result'] == 'fail' for item in readings)
+        differences = changes[path]
+        quality.append({'destination_ipv4': path[0], 'next_hop': path[1], 'attempted': attempted,
+                        'without_echo': failed, 'no_echo_pct': round(100 * failed / attempted, 2) if attempted else None,
+                        'skipped': sum(item['result'] == 'skipped' for item in readings),
+                        'unavailable': sum(item['result'] == 'unavailable' for item in readings),
+                        'variation_pairs': len(differences),
+                        'median_absolute_rtt_change_ms': round(median(differences), 2) if differences else None})
+    return quality
 
 
 def recent_neighbors(db, now, settings):
@@ -36,6 +64,7 @@ def recent_summary(db, now, settings):
     if settings['interface']:
         names.insert(0, telemetry.link_key(settings))
     checks = {name: [] for name in names}
+    icmp = {endpoint['name']: [] for endpoint in settings['endpoints'] if 'ping' in endpoint}
     missed = 0
     signals = {}
     traffic = []
@@ -43,7 +72,10 @@ def recent_summary(db, now, settings):
         sample = json.loads(row['payload'])
         missed += sample['missed_rounds']
         for name in checks.keys() & sample['checks'].keys():
-            checks[name].append(sample['checks'][name])
+            reading = sample['checks'][name]
+            checks[name].append(reading)
+            if name in icmp:
+                icmp[name].append((row['observed_at'], reading))
         connection = sample.get('connection') or {}
         if signal := (connection.get('wifi') or {}).get('signal_dbm'):
             signals[connection['metadata_observed_at']] = signal
@@ -77,10 +109,14 @@ def recent_summary(db, now, settings):
                   'peak_rx_mbps': max((item['rx_mbps'] for item in traffic), default=None),
                   'peak_tx_mbps': max((item['tx_mbps'] for item in traffic), default=None),
                   **{key: sum(item[key] for item in traffic) if traffic else None for key in telemetry.COUNTERS[2:]}}
+    icmp_quality = {endpoint['name']: _icmp_quality(reversed(icmp[endpoint['name']]),
+                                                    endpoint.get('interval_s', settings['interval_s']))
+                    for endpoint in settings['endpoints'] if endpoint['name'] in icmp}
     return {'window_s': WINDOW_S, 'from': utc(start), 'through': utc(now), 'rounds': len(rows),
             'latest_at': utc(rows[0]['observed_at']) if rows else None,
             'stale': not rows or now - rows[0]['observed_at'] >= settings['interval_s'] * 3,
-            'missed_rounds': missed, 'targets': targets, 'latest_routes': latest_routes, 'connection': connection}
+            'missed_rounds': missed, 'targets': targets, 'latest_routes': latest_routes, 'connection': connection,
+            'icmp_quality': icmp_quality}
 
 
 def _recent_speed(db, now, speed, configuration_id):
@@ -120,14 +156,18 @@ def baseline_comparison(db, now, settings):
                 path = next((item for item in entry['paths'] if item['state'] == 'usable' and
                              (item['route']['destination_ipv4'], item['route']['next_hop']) == key), None)
                 if path is not None:
-                    reference = (row['id'], path['median_latency_ms'], path['stats_ms']['p95'])
+                    reference = (row['id'], path['median_latency_ms'], path['stats_ms']['p95'], path['stats_ms'].get('count', 0))
                     break
             elif key == (None, None) and entry:
-                reference = (row['id'], entry.get('median_latency_ms'), None)
+                reference = (row['id'], entry.get('median_latency_ms'), None, 0)
                 break
-        identifier, previous, p95 = reference or (None, None, None)
+        identifier, previous, p95, count = reference or (None, None, None, 0)
+        suggested = None
+        if key[0] and count >= 20 and p95 is not None and previous is not None:
+            suggested = round(p95 + max(0, p95 - previous), 2)
         targets[name] = {'recent_median_ms': current, 'baseline_id': identifier, 'baseline_median_ms': previous,
                          'baseline_p95_ms': p95, 'delta_ms': _difference(current, previous),
+                         'suggested_latency_review_ms': suggested, 'baseline_latency_count': count,
                          'recent_median_above_baseline_p95': current > p95 if current is not None and p95 is not None else None}
     baseline_mbps = None
     if speed:
