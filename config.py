@@ -48,7 +48,9 @@ def load(path):
         raise ValueError('Configure 1–16 endpoints')
     seen = {'ethernet', 'speed_peer'}
     for endpoint in endpoints:
-        if not isinstance(endpoint, dict) or set(endpoint) - {'name', 'role', 'url', 'ping', 'expected_body'}:
+        if not isinstance(endpoint, dict) or set(endpoint) - {
+            'name', 'role', 'url', 'ping', 'expected_body', 'hourly_url', 'hourly_expected_body',
+        }:
             raise ValueError('Invalid endpoint settings')
         name = endpoint.get('name', '')
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', name) or name in seen:
@@ -64,9 +66,17 @@ def load(path):
                 raise ValueError(f'{name}: ping requires an interface and accepts no expected body')
         else:
             _validate_url(endpoint['url'])
-            body = endpoint.get('expected_body', '')
+        if 'hourly_url' in endpoint:
+            _validate_url(endpoint['hourly_url'])
+            primary_ip = endpoint['ping'] if 'ping' in endpoint else urlsplit(endpoint['url']).hostname
+            if urlsplit(endpoint['hourly_url']).hostname != primary_ip:
+                raise ValueError(f'{name}: hourly_url must use the same IPv4 address as the regular check')
+        elif 'hourly_expected_body' in endpoint:
+            raise ValueError(f'{name}: hourly_expected_body requires hourly_url')
+        for key in ('expected_body', 'hourly_expected_body'):
+            body = endpoint.get(key, '')
             if not isinstance(body, str) or len(body.encode()) > 256:
-                raise ValueError(f'{name}: expected_body must be at most 256 bytes')
+                raise ValueError(f'{name}: {key} must be at most 256 bytes')
     interval = _number(raw, 'interval_s', 5, 1, 60, (int,))
     speed = raw.get('speed')
     if speed is not None:
@@ -83,7 +93,9 @@ def load(path):
         }
     if raw.get('hourly_speed') and speed is None:
         raise ValueError('hourly_speed requires a speed peer')
-    measurement_setup = {'interface': interface, 'endpoints': sorted(endpoints, key=lambda endpoint: endpoint['name']),
+    passive_endpoints = [{key: value for key, value in endpoint.items() if not key.startswith('hourly_')}
+                         for endpoint in endpoints]
+    measurement_setup = {'interface': interface, 'endpoints': sorted(passive_endpoints, key=lambda endpoint: endpoint['name']),
                          'speed': {'url': speed['url'], 'bytes': speed['bytes']} if speed else None}
     configuration_id = hashlib.sha256(json.dumps(measurement_setup, sort_keys=True).encode()).hexdigest()
     return {

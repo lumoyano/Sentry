@@ -14,6 +14,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
+import bench_host
 import config
 import insights
 import monitor
@@ -117,6 +118,18 @@ class IncidentsTest(unittest.TestCase):
 
 
 class ScheduleTest(unittest.TestCase):
+    def test_functional_url_cannot_add_a_new_host_or_change_readiness_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.toml'
+            ready = '[[endpoints]]\nname="app"\nrole="service"\nurl="http://192.0.2.20/ready"\n'
+            path.write_text(ready, encoding='utf-8')
+            original = config.load(path)['configuration_id']
+            path.write_text(ready + 'hourly_url="http://192.0.2.20:8080/check"\n', encoding='utf-8')
+            self.assertEqual(config.load(path)['configuration_id'], original)
+            path.write_text(ready + 'hourly_url="http://192.0.2.21/check"\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'same IPv4 address'):
+                config.load(path)
+
     def test_daily_then_hourly_then_triggered_with_shared_speed_cooldown(self):
         settings = {'baseline_hour': 3, 'hourly_interval_s': 3600, 'hourly_speed': False}
         at = datetime(2026, 12, 6, 3, 15).timestamp()
@@ -157,12 +170,16 @@ class LiveLoopbackTest(unittest.TestCase):
     def test_collector_and_api_with_disposable_service(self):
         class Demo(http.server.BaseHTTPRequestHandler):
             code = 200
+            functional_calls = 0
 
             def do_GET(self):
                 if self.path == '/health.txt':
                     time.sleep(0.02)
+                if self.path == '/functional':
+                    Demo.functional_calls += 1
                 body = b'x' * 65536 if self.path == '/speed.bin' else b'ok\n'
-                self.send_response(self.code if self.path == '/health.txt' else 200)
+                code = {'/health.txt': self.code, '/functional': 500}.get(self.path, 200)
+                self.send_response(code)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -176,6 +193,7 @@ class LiveLoopbackTest(unittest.TestCase):
             path.write_text(f'interval_s = 1\nprobe_timeout_s = 0.5\nbaseline_hour = {(datetime.now().hour + 1) % 24}\n'
                             f'latency_threshold_ms = 5\n[[endpoints]]\nname="web"\nrole="service"\n'
                             f'url="{base}/health.txt"\nexpected_body="ok"\n'
+                            f'hourly_url="{base}/functional"\n'
                             f'[[endpoints]]\nname="control"\nrole="gateway"\nurl="{base}/control"\n'
                             f'[speed]\nurl="{base}/speed.bin"\nbytes=65536\nmin_mbps=0.01\n',
                             encoding='utf-8')
@@ -231,8 +249,11 @@ class LiveLoopbackTest(unittest.TestCase):
                     self.assertIn(b'| control | pass | pass |', report)
                     self.assertGreaterEqual(json.loads(fetch('summary'))['targets']['web']['failed'], 2)
                     self.assertIsNone(json.loads(fetch('baseline-comparison'))['baseline'])
-                    wait_for('diagnostics', lambda data: any(item['kind'] == 'hourly' and item['completed_at']
-                                                              for item in data['diagnostics']))
+                    payload = wait_for('diagnostics', lambda data: any(item['kind'] == 'hourly' and item['completed_at']
+                                                                       for item in data['diagnostics']))
+                    hourly = next(item['measurements'] for item in payload['diagnostics'] if item['kind'] == 'hourly')
+                    self.assertEqual(hourly['program_checks']['web']['http_status'], 500)
+                    self.assertEqual(Demo.functional_calls, 1)
                     with self.assertRaises(HTTPError) as error:
                         fetch('samples?limit=121')
                     self.assertEqual(error.exception.code, 400)
@@ -243,6 +264,35 @@ class LiveLoopbackTest(unittest.TestCase):
                     for server, worker in zip((demo, api), workers):
                         server.shutdown()
                         worker.join()
+
+    def test_wired_simulator_keeps_control_service_up_in_each_fault(self):
+        server = self.enterContext(bench_host.BenchServer(('127.0.0.1', 0), '127.0.0.1', 65536))
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+
+        def check(path, body=None):
+            endpoint = {'url': base + path}
+            if body:
+                endpoint['expected_body'] = body
+            return probes.check(endpoint, None, 2)
+
+        self.assertFalse(server.verify_request(None, ('127.0.0.2', 1234)))
+        self.assertEqual(check('/service-1/check', 'result=42')['result'], 'pass')
+        server.mode = 'appfail'
+        self.assertEqual(check('/service-1/ready', 'ok')['result'], 'pass')
+        self.assertEqual(check('/service-1/check')['http_status'], 500)
+        server.mode = 'down'
+        self.assertEqual(check('/service-1/ready')['http_status'], 503)
+        self.assertEqual(check('/service-2/check', 'result=63')['result'], 'pass')
+        server.mode = 'lag'
+        self.assertGreater(check('/service-1/ready')['latency_ms'], 350)
+        server.mode = 'slow'
+        speed = probes.measure_speed({'url': base + '/speed.bin', 'bytes': 65536, 'timeout_s': 2, 'min_mbps': 8}, None)
+        self.assertEqual((speed['result'], speed['bytes'], speed['complete']), ('fail', 65536, True))
+        self.assertEqual(check('/service-2/ready', 'ok')['result'], 'pass')
 
 
 if __name__ == '__main__':

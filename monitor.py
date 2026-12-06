@@ -43,6 +43,9 @@ def round_checks(settings, workers):
         reason = checks['ethernet']['reason']
         state = 'skipped' if reason == 'carrier_down' else 'unavailable'
         checks.update((endpoint['name'], probes.result(state, reason)) for endpoint in endpoints)
+    elif workers is None:
+        for endpoint in endpoints:
+            checks[endpoint['name']] = probes.check(endpoint, interface, settings['probe_timeout_s'])
     else:
         jobs = {endpoint['name']: workers.submit(probes.check, endpoint, interface, settings['probe_timeout_s'])
                 for endpoint in endpoints}
@@ -52,6 +55,18 @@ def round_checks(settings, workers):
 
 def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, speed_context=None):
     readings = [sample[1] for sample in samples]
+    program_checks = {}
+    if kind == 'hourly':
+        programs = []
+        for endpoint in settings['endpoints']:
+            if 'hourly_url' in endpoint:
+                program = {'name': endpoint['name'], 'url': endpoint['hourly_url']}
+                if 'hourly_expected_body' in endpoint:
+                    program['expected_body'] = endpoint['hourly_expected_body']
+                programs.append(program)
+        if programs:
+            program_checks = round_checks({**settings, 'endpoints': programs}, None)
+            program_checks.pop('ethernet', None)
     speed = None
     if speed_blocker is None:
         interface = settings['interface']
@@ -72,7 +87,7 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
                          'sampled_at': [storage.utc(sample[0]) for sample in samples],
                          'speed_skip_reason': speed_blocker, 'valid_baseline': valid_baseline,
                          'trigger_endpoints': trigger_endpoints, 'speed_context': speed_context,
-                         'configuration_id': settings['configuration_id']}
+                         'configuration_id': settings['configuration_id'], 'program_checks': program_checks}
 
 
 def speed_block_reason(settings, db, now, last_speed):

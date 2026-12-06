@@ -27,6 +27,10 @@ name = "service_1"
 role = "service"
 url = "http://192.0.2.20:8081/health.txt"
 expected_body = "ok"
+# Optional functional check on the same IPv4 address, once per hour.
+# For a complete example with the Windows simulator see docs/WIRED_HOST.md.
+# hourly_url = "http://192.0.2.20:8081/service-1/check"
+# hourly_expected_body = "result=42"
 
 [[endpoints]]
 name = "service_2"

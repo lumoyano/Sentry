@@ -2,12 +2,14 @@
 
 A Raspberry Pi 5 monitor with a read-only test API. The collector records endpoint reachability, latency, and bounded download measurements in local SQLite. It writes a report automatically when a confirmed incident recovers.
 
+For the Windows spare PC, use the [wired-host simulator](docs/WIRED_HOST.md) to test service failure, latency, slow downloads, and an application that fails while its readiness endpoint stays healthy.
+
 ## What runs
 
 | When | What Sentry does |
 | --- | --- |
 | Every 5 seconds | Check Ethernet carrier, when configured, then reach the configured gateway, uplink, and services. Record result, latency, and any failed or skipped checks. A successful check above the configured latency threshold can trigger a speed measurement. |
-| Once per hour | Summarize three consecutive regular rounds. This adds no endpoint probes. An hourly speed measurement is opt-in. |
+| Once per hour | Summarize three consecutive regular rounds. An endpoint with an opt-in `hourly_url` gets one bounded functional HTTP request. An hourly speed measurement is opt-in separately. |
 | Once a day | During the configured hour in the Pi’s local time, summarize three consecutive regular rounds from that hour. The default window is 03:00–03:59 local time. Record an optional speed measurement when the shared budget permits it. A baseline with three passing rounds and no speed measurement is usable for latency. If an attempted speed measurement fails, the baseline stays visible as unusable. |
 
 Sentry only contacts configured targets. The default latency trigger is 250 ms. Speed measurements are opt-in. Each reads up to 2 MiB by default from the configured HTTP peer, with an eight-second deadline. Triggered, hourly, and baseline speed tests share a five-minute default cooldown and a maximum of 12 attempts in any 24 hours, including interrupted attempts. At default settings that allows up to 24 MiB of measured payload per day, plus protocol overhead. `/v1/status` shows the budget when a speed peer is enabled. A pending or open speed incident gets follow-up measurements when the budget allows, even if endpoint latency returns to normal. Raw rounds and non-baseline diagnostics are retained for about seven days by default. Baselines and incident reports are retained.
@@ -34,7 +36,7 @@ The collector is the only writer. Keep `config.toml` and `.state/` private and u
 | `/v1/status` | `normal`, `flag`, or `stale`, the latest round and speed measurement, and gateway, uplink, and service results. At the default cadence, data becomes stale after 15 seconds. |
 | `/v1/samples` | Recent timestamped rounds with per-target state, latency, reason, slow endpoints, and missed-round count. |
 | `/v1/summary` | The last five minutes per target, including passes, attempts, failures, skips, unavailable results, median and 95th-percentile latency, and recorded missed rounds. Latency statistics use successful measurements. |
-| `/v1/diagnostics` | Triggered, hourly, and baseline test results. A record without a completion timestamp was started but has not produced a result. |
+| `/v1/diagnostics` | Triggered, hourly, and baseline test results. Hourly records include `program_checks` for endpoints with functional checks. A record without a completion timestamp was started but has not produced a result. |
 | `/v1/baselines` | Daily baseline attempts and whether they are usable. |
 | `/v1/baseline-comparison` | Recent five-minute median latency versus the latest usable morning baseline. If comparable data exists, also compare the most recent completed non-baseline download in the last 24 hours. Missing comparisons have `null` deltas. |
 | `/v1/incidents` | Open and closed incidents with IDs, start and end, evidence, and coverage. |
