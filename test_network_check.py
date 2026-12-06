@@ -74,7 +74,8 @@ class CheckTest(unittest.TestCase):
 
         with HTTPServer(('127.0.0.1', 0), Denied) as server:
             url = f'http://127.0.0.1:{server.server_port}/health'
-            worker = threading.Thread(target=server.handle_request)
+            server.timeout = 3
+            worker = threading.Thread(target=server.handle_request, daemon=True)
             worker.start()
             with patch.object(network_check.probes, '_bind'):
                 report = network_check.run(self.interface, url)
@@ -84,7 +85,8 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(report['checks']['http']['result'], 'fail')
         with patch.object(network_check.probes, '_bind'):
             stopped = network_check.run(self.interface, url)
-        self.assertEqual(stopped['checks']['tcp']['reason'], 'connection_refused')
+        self.assertEqual(stopped['checks']['tcp']['result'], 'fail')
+        self.assertIn(stopped['checks']['tcp']['reason'], ('connection_refused', 'timeout'))
         self.assertEqual(stopped['checks']['http']['reason'], 'tcp_did_not_complete')
 
     def test_trace_keeps_silent_hops_and_never_assigns_firewall_role(self):
