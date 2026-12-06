@@ -6,6 +6,10 @@ connection_name = "Wired demo"
 # dns_server = "192.0.2.1"
 # Keep probes in standby until this interface has an address in the expected subnet.
 # required_ipv4_subnet = "192.0.2.0/24"
+# For approved direct and routed networks, use allowed_ipv4_subnets instead.
+# allowed_ipv4_subnets = ["192.0.2.0/24", "198.51.100.0/24"]
+# endpoints_file = "approved-hosts.toml" # Shared [[endpoints]] entries from a local file.
+# route_anchor = "gateway" # Verify this upstream gateway before testing targets reached through a next hop.
 interval_s = 5
 probe_timeout_s = 1
 latency_threshold_ms = 250
@@ -20,6 +24,7 @@ baseline_hour = 3 # Pi local time. Runs during this hour only.
 name = "gateway"
 role = "gateway"
 ping = "192.0.2.1"
+# Use ping = "@gateway" to follow this interface's current default gateway.
 
 # Monitor a host independently of its application.
 # [[endpoints]]

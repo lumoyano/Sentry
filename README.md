@@ -37,6 +37,8 @@ The collector is the only writer. Keep `config.toml` and `.state/` private and u
 | --- | --- |
 | `/v1/status` | `normal`, `flag`, or `stale`, the latest round and speed measurement, and gateway, uplink, and service results. At the default cadence, data becomes stale after 15 seconds. |
 | `/v1/connections` | Connection identity and freshness for all served profiles. Use `?profile=<interface>` on other routes to select a profile. |
+| `/v1/paths` | Each configured target’s status and route on every profile that monitors it. |
+| `/v1/neighbors` | Passive IPv4 neighbors already recorded by the kernel. |
 | `/v1/speed` | Request queue, budget, and history for the configured download peer. |
 | `/v1/samples` | Recent timestamped rounds with per-target state, latency, reason, slow endpoints, and missed-round count. |
 | `/v1/summary` | The last five minutes per target, including passes, attempts, failures, skips, unavailable results, median and 95th-percentile latency, and recorded missed rounds. Latency statistics use successful measurements. |

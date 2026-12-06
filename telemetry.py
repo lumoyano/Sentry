@@ -4,6 +4,8 @@ import ipaddress
 import json
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 
@@ -16,6 +18,8 @@ def identity(settings):
               'interface': interface, 'medium': settings.get('connection_medium', 'ethernet' if interface else 'system')}
     if subnet := settings.get('required_ipv4_subnet'):
         result['required_ipv4_subnet'] = str(subnet)
+    elif subnets := settings.get('allowed_ipv4_subnets'):
+        result['allowed_ipv4_subnets'] = [str(network) for network in subnets]
     return result
 
 
@@ -47,20 +51,97 @@ def _command(*args):
         return ''
 
 
+def _ip_json(*args):
+    try:
+        return json.loads(_command('ip', '-j', '-4', *args) or '[]')
+    except json.JSONDecodeError:
+        return []
+
+
 def interface_ipv4(interface):
-    addresses = json.loads(_command('ip', '-j', '-4', 'addr', 'show', 'dev', interface) or '[]')
+    addresses = _ip_json('addr', 'show', 'dev', interface)
     return [address['local'] for row in addresses for address in row.get('addr_info', []) if 'local' in address]
 
 
-def in_configured_subnet(settings):
-    subnet = settings.get('required_ipv4_subnet')
-    return subnet is None or any(ipaddress.IPv4Address(address) in subnet for address in interface_ipv4(settings['interface']))
+def configured_subnets(settings):
+    return settings.get('allowed_ipv4_subnets') or ((settings['required_ipv4_subnet'],) if settings.get('required_ipv4_subnet') else ())
+
+
+def in_configured_subnet(settings, addresses=None):
+    subnets = configured_subnets(settings)
+    if not subnets:
+        return True
+    if addresses is None:
+        addresses = interface_ipv4(settings['interface'])
+    return any(ipaddress.IPv4Address(address) in subnet for address in addresses for subnet in subnets)
+
+
+def _default_gateway(interface):
+    routes = _ip_json('route', 'show', 'default', 'dev', interface)
+    return min((route for route in routes if 'gateway' in route), key=lambda route: route.get('metric', 0),
+               default={}).get('gateway')
 
 
 def _ipv4(interface):
-    routes = json.loads(_command('ip', '-j', '-4', 'route', 'show', 'default', 'dev', interface) or '[]')
-    gateway = next((route['gateway'] for route in routes if 'gateway' in route), None)
-    return interface_ipv4(interface), gateway
+    return interface_ipv4(interface), _default_gateway(interface)
+
+
+def neighbors(interface):
+    rows = _ip_json('neigh', 'show', 'dev', interface)
+    return [{'ipv4': row['dst'], 'state': row.get('state', [])} for row in rows
+            if 'dst' in row and row.get('lladdr') and not {'FAILED', 'INCOMPLETE'}.intersection(row.get('state', []))][:64]
+
+
+class RouteInspector:
+    def __init__(self, interface):
+        self.interface = interface
+        self.lock = threading.Lock()
+        self.cache = {}
+        self.anchor = None
+        self.generation = 0
+
+    def reset(self):
+        with self.lock:
+            self.cache.clear()
+            self.anchor = None
+            self.generation += 1
+
+    def _cached(self, key, read):
+        now = time.monotonic()
+        with self.lock:
+            record = self.cache.get(key)
+            if record and now < record[0]:
+                return record[1]
+            generation = self.generation
+        value = read()
+        with self.lock:
+            if generation == self.generation:
+                self.cache = {name: item for name, item in self.cache.items() if item[0] > now}
+                self.cache[key] = (now + (30 if value else 5), value)
+        return value
+
+    def gateway(self):
+        return self._cached(None, lambda: _default_gateway(self.interface))
+
+    def lookup(self, address):
+        def lookup():
+            rows = _ip_json('route', 'get', address, 'oif', self.interface)
+            if not rows or rows[0].get('dev') != self.interface:
+                return None
+            route = rows[0]
+            gateway = route.get('gateway')
+            return {'destination_ipv4': address, 'interface': self.interface,
+                    'source_ipv4': route.get('prefsrc') or route.get('src'),
+                    'next_hop': gateway, 'kind': 'routed' if gateway else 'on_link'}
+        return self._cached(address, lookup)
+
+    def observe_anchor(self, result, max_age):
+        with self.lock:
+            self.anchor = (result == 'pass', time.monotonic() + max_age)
+
+    def anchor_passes(self):
+        with self.lock:
+            return bool(self.anchor and self.anchor[0] and time.monotonic() < self.anchor[1])
 
 
 def _counters(interface):
@@ -88,12 +169,14 @@ class ConnectionSampler:
         data = {**self.identity, 'link': link_result}
         if not interface:
             return data
+        neighbor_snapshot = None
         if link_result != self.last_state or monotonic - self.last_refresh >= 30 or reset:
             self.addresses, self.gateway = _ipv4(interface)
             if self.identity['medium'] == 'wifi':
                 self.wifi = parse_wifi(_command('iw', 'dev', interface, 'link'), self.record_ssid)
             self.last_refresh = monotonic
             self.updated_at = at
+            neighbor_snapshot = neighbors(interface)
         self.last_state = link_result
         values = _counters(interface)
         traffic = None
@@ -108,4 +191,5 @@ class ConnectionSampler:
                            **{key: delta[key] for key in COUNTERS[2:]}}
         self.previous = (monotonic, values) if values and link_result == 'pass' else None
         return {**data, 'ipv4': self.addresses, 'gateway': self.gateway, 'wifi': self.wifi,
-                'metadata_observed_at': self.updated_at, 'traffic': traffic, 'counters': values}
+                'metadata_observed_at': self.updated_at, 'traffic': traffic, 'counters': values,
+                **({'neighbors': neighbor_snapshot} if neighbor_snapshot is not None else {})}

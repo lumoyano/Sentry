@@ -40,7 +40,7 @@ def collector_lock(database):
         yield
 
 
-def round_checks(settings, workers, endpoints=None, resolver=None, network_ready=None):
+def round_checks(settings, workers, endpoints=None, resolver=None, network_ready=None, routes=None):
     interface = settings['interface']
     key = telemetry.link_key(settings)
     checks = {key: probes.carrier(interface)} if interface else {}
@@ -53,17 +53,31 @@ def round_checks(settings, workers, endpoints=None, resolver=None, network_ready
         reason = checks[key]['reason']
         state = 'skipped' if reason == 'carrier_down' else 'unavailable'
         checks.update((endpoint['name'], probes.result(state, reason)) for endpoint in endpoints)
-    elif workers is None:
+        if routes and settings.get('route_anchor'):
+            routes.observe_anchor('skipped', settings['interval_s'])
+        return checks
+
+    anchor = settings.get('route_anchor')
+    if routes and anchor:
+        reference = next((endpoint for endpoint in endpoints if endpoint['name'] == anchor), None)
+        if reference:
+            reading = probes.check(reference, interface, settings['probe_timeout_s'], resolver, routes)
+            checks[anchor] = reading
+            routes.observe_anchor(reading['result'], reference.get('interval_s', settings['interval_s']) * 3)
+            endpoints = [endpoint for endpoint in endpoints if endpoint['name'] != anchor]
+
+    if workers is None:
         for endpoint in endpoints:
-            checks[endpoint['name']] = probes.check(endpoint, interface, settings['probe_timeout_s'], resolver)
+            checks[endpoint['name']] = probes.check(endpoint, interface, settings['probe_timeout_s'], resolver, routes, bool(anchor))
     else:
-        jobs = {endpoint['name']: workers.submit(probes.check, endpoint, interface, settings['probe_timeout_s'], resolver)
+        jobs = {endpoint['name']: workers.submit(probes.check, endpoint, interface, settings['probe_timeout_s'],
+                                                 resolver, routes, bool(anchor))
                 for endpoint in endpoints}
         checks.update((name, job.result()) for name, job in jobs.items())
     return checks
 
 
-def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, speed_context=None, resolver=None):
+def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, speed_context=None, resolver=None, routes=None):
     readings = [sample[1] for sample in samples]
     program_checks = {}
     if kind == 'hourly':
@@ -75,7 +89,7 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
                     program['expected_body'] = endpoint['hourly_expected_body']
                 programs.append(program)
         if programs:
-            program_checks = round_checks(settings, None, programs, resolver)
+            program_checks = round_checks(settings, None, programs, resolver, routes=routes)
             program_checks.pop(telemetry.link_key(settings), None)
     speed = None
     if speed_blocker is None:
@@ -85,7 +99,7 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
         elif interface and probes.carrier(interface)['result'] != 'pass':
             speed = probes.result('skipped', 'carrier_not_ready')
         else:
-            speed = probes.measure_speed(settings['speed'], interface, resolver)
+            speed = probes.measure_speed(settings['speed'], interface, resolver, routes, bool(settings.get('route_anchor')))
     summary = {}
     for name in dict.fromkeys(name for reading in readings for name in reading):
         checks = [reading[name] for reading in readings if name in reading]
@@ -179,17 +193,19 @@ def collect(settings):
     exempt_targets = tuple(name for name, target in endpoint_options.items() if not target.get('incident_on_failure', True))
     with collector_lock(path):
         storage.initialize(path, exempt_targets)
-        with closing(storage.connect(path)) as db, ThreadPoolExecutor(max_workers=32) as probes_pool, \
+        with closing(storage.connect(path)) as db, ThreadPoolExecutor(max_workers=8) as probes_pool, \
                 ThreadPoolExecutor(max_workers=1) as diagnostics_pool:
             deadline = time.monotonic()
             missed = 0
             previous = None
             pending = None
-            network_was_ready = None
+            network_identity = None
             recent_samples = deque(maxlen=3)
             connection = telemetry.ConnectionSampler(settings)
             key = telemetry.link_key(settings)
             resolver = Resolver(settings['dns_server'], settings['interface']) if settings['dns_server'] else None
+            interface = settings['interface']
+            routes = telemetry.RouteInspector(interface) if interface else None
             deadlines = {}
             intervals = {item['name']: item.get('interval_s', interval) for item in settings['endpoints']}
             intervals[key] = interval
@@ -208,13 +224,19 @@ def collect(settings):
                 if previous and abs((observed - previous[0]) - (monotonic - previous[1])) > interval:
                     missed = max(1, missed)
                 previous = observed, monotonic
-                network_ready = telemetry.in_configured_subnet(settings)
-                changed_network = network_ready != network_was_ready
-                network_was_ready = network_ready
+                addresses = tuple(telemetry.interface_ipv4(interface)) if telemetry.configured_subnets(settings) else ()
+                network_ready = telemetry.in_configured_subnet(settings, addresses)
+                current_network = network_ready, addresses
+                changed_network = current_network != network_identity
+                network_identity = current_network
                 if changed_network:
                     deadlines.clear()
+                    if routes:
+                        routes.reset()
+                    if resolver:
+                        resolver = Resolver(settings['dns_server'], interface)
                 due = due_endpoints(settings['endpoints'], intervals, deadlines, tick_at)
-                checks = round_checks(settings, probes_pool, due, resolver, network_ready)
+                checks = round_checks(settings, probes_pool, due, resolver, network_ready, routes)
                 for name, reading in checks.items():
                     if name in endpoint_options:
                         target = endpoint_options[name]
@@ -273,6 +295,7 @@ def collect(settings):
                                        'connection': connection_state} if run_speed else None
                             pending = identifier, diagnostics_pool.submit(
                                 run_diagnostic, settings, kind, samples, reason, triggers, context, resolver,
+                                routes,
                             )
                             if run_speed:
                                 last_speed = at
@@ -327,6 +350,43 @@ def connection_overview(profiles, now):
     return {'profiles': connections}
 
 
+def paths_overview(profiles, now):
+    grouped = {}
+    roles = {'gateway': 'gateway', 'uplink': 'uplink', 'host': 'monitored_hosts', 'service': 'monitored_services'}
+    for key, settings in profiles.items():
+        try:
+            with closing(storage.connect(settings['database'], read_only=True)) as db:
+                status = profile_status(db, now, settings)
+        except sqlite3.OperationalError:
+            status = {'status': 'unavailable'}
+        for endpoint in settings['endpoints']:
+            name = endpoint['name']
+            target = endpoint.get('ping') or endpoint['url']
+            # Each interface gateway is its own target even though the selector has the same spelling.
+            group_key = name, target if target != '@gateway' else key
+            group = grouped.setdefault(group_key, {'name': name, 'label': endpoint.get('label', name), 'paths': {}})
+            reading = status.get(roles[endpoint['role']], {}).get(name, {})
+            group['paths'][key] = {'connection': telemetry.identity(settings)['name'], 'profile_status': status['status'],
+                                   'result': reading.get('result', 'unavailable'), 'reason': reading.get('reason'),
+                                   'observed_at': reading.get('observed_at'), 'stale': reading.get('stale', True) or status.get('stale', True),
+                                   'route': reading.get('route'), 'incident_on_failure': endpoint.get('incident_on_failure', True)}
+    for group in grouped.values():
+        readings = list(group['paths'].values())
+        passed = sum(not path['stale'] and path['result'] == 'pass' for path in readings)
+        failed = sum(not path['stale'] and path['result'] == 'fail' for path in readings)
+        blocked = any(not path['stale'] and path['reason'] == 'upstream_path_unverified' for path in readings)
+        if passed == len(readings):
+            state = 'reachable_all_paths'
+        elif passed:
+            state = 'reachable_degraded' if failed or blocked else 'reachable_partial'
+        elif failed == len(readings):
+            state = 'unreachable_all_paths'
+        else:
+            state = 'unverified'
+        group['state'] = state
+    return {'targets': list(grouped.values())}
+
+
 def api_handler(settings, included=()):
     profiles = {profile_key(item): item for item in (settings, *included)}
     if len(profiles) != 1 + len(included):
@@ -350,9 +410,13 @@ def api_handler(settings, included=()):
             if route == '/v1/connections':
                 self.send_payload(200, connection_overview(profiles, time.time()))
                 return
+            if route == '/v1/paths':
+                self.send_payload(200, paths_overview(profiles, time.time()))
+                return
             readers = {'/v1/samples': storage.samples, '/v1/incidents': storage.incidents,
                        '/v1/diagnostics': storage.diagnostics, '/v1/baselines': storage.diagnostics}
-            views = {'/v1/summary': insights.recent_summary, '/v1/baseline-comparison': insights.baseline_comparison}
+            views = {'/v1/summary': insights.recent_summary, '/v1/baseline-comparison': insights.baseline_comparison,
+                     '/v1/neighbors': insights.recent_neighbors}
             segments = route.strip('/').split('/')
             report = len(segments) == 4 and segments[:2] == ['v1', 'incidents'] and segments[3] == 'report'
             if route not in ('/v1/status', '/v1/speed') and route not in readers and route not in views and not report:

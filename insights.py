@@ -13,6 +13,17 @@ SPEED_WINDOW_S = 86400
 SAME_CONFIGURATION = "coalesce(json_extract(payload, '$.configuration_id'), ?)=?"
 
 
+def recent_neighbors(db, now, settings):
+    configuration_id = settings['configuration_id']
+    row = db.execute(
+        'SELECT observed_at,payload FROM samples WHERE observed_at>? AND observed_at<=? '
+        "AND json_type(payload, '$.connection.neighbors')='array' AND " + SAME_CONFIGURATION +
+        ' ORDER BY observed_at DESC,id DESC LIMIT 1', (now - 180, now, configuration_id, configuration_id),
+    ).fetchone()
+    return {'connection': telemetry.identity(settings), 'observed_at': utc(row['observed_at']) if row else None,
+            'neighbors': json.loads(row['payload'])['connection']['neighbors'] if row else [], 'source': 'kernel_neighbor_cache'}
+
+
 def recent_summary(db, now, settings):
     start = now - WINDOW_S
     configuration_id = settings['configuration_id']

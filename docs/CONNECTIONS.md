@@ -55,6 +55,16 @@ Use a target interval that is a multiple of the collector interval. An omitted i
 
 For a movable Ethernet connection, set `required_ipv4_subnet` at the top of its profile, for example `required_ipv4_subnet = "192.0.2.0/24"`. The collector stays in `standby` with no outbound probes until that interface holds an address in the subnet. Switching networks keeps the database and resumes probing when the configured subnet returns.
 
+## Monitor the same home hosts through Wi-Fi and the Opal
+
+With the Opal in router mode, connect the home switch to Opal WAN and leave the Pi on an Opal LAN port. List both approved Ethernet subnets with `allowed_ipv4_subnets` in place of `required_ipv4_subnet`. The Pi can then use either a direct home Ethernet connection or the routed Opal path. For each configured target, Sentry looks up the IPv4 route on the selected interface and records the source IP and next hop. The probe stays bound to that interface.
+
+Set `ping = "@gateway"` for an endpoint that follows the current default gateway on its interface. For the Opal route, also configure a gateway ping to the home router and name it in `route_anchor`. When that check fails, Sentry records the upstream failure and skips targets that need a routed next hop. Direct targets can still be checked. This separates an Opal WAN outage from an AlmeidaStation outage.
+
+Keep approved hosts and application URLs in `endpoints_file` if Wi-Fi and Ethernet should share an inventory. The file contains `[[endpoints]]` entries, checked alongside the profile’s inline entries. Set `endpoint_intervals = { server = 30 }` in a profile to override a shared target’s interval on that path. Up to 64 configured targets per profile use their own schedules, with at most eight regular checks in flight. Restart the collector after editing the inventory. `/v1/neighbors?profile=wlan0` shows existing IPv4 neighbors from the Pi’s kernel cache. That list is partial and can include stale entries. Adding a target to the inventory authorizes Sentry to check it.
+
+`/v1/paths` groups the same configured target across interfaces. It reports healthy paths, blocked routed paths, and individual failures. If a target responds over Wi-Fi while its Opal route is blocked, the target shows as reachable with a degraded path. Impact and incident evidence remain available per profile.
+
 `/v1/status` shows the profile and interface, current IPv4 and gateway, and Wi-Fi signal, frequency, and negotiated link rates when the OS provides them. Each sample includes interface traffic counters and rates derived from the previous interval. Those rates describe traffic the Pi saw. Negotiated Wi-Fi rates describe the radio association. The speed test measures a specific transfer to the configured peer.
 
 ## Request a speed measurement

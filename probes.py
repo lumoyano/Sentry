@@ -45,7 +45,7 @@ def _ping(address, interface, timeout):
         rtt = re.search(r'time[=<]\s*(\d+(?:\.\d+)?)\s*ms', completed.stdout)
         return result('pass', latency_ms=float(rtt[1]) if rtt else None)
     if completed.returncode == 1:
-        return result('fail', 'no_reply')
+        return result('fail', 'network_unreachable' if 'Destination Net Unreachable' in completed.stdout else 'no_reply')
     return result('unavailable', 'ping_error')
 
 
@@ -142,36 +142,61 @@ def _speed_timeout(received, elapsed):
     return result('unavailable', 'speed_timeout', bytes=0, complete=False)
 
 
-def check(endpoint, interface, timeout, resolver=None):
+def _route_context(routes, address, require_upstream):
+    if routes is None:
+        return None, None
+    route = routes.lookup(address)
+    if route is None:
+        return None, result('unavailable', 'no_interface_route')
+    if route['next_hop'] and require_upstream and not routes.anchor_passes():
+        return route, result('skipped', 'upstream_path_unverified', route=route)
+    return route, None
+
+
+def check(endpoint, interface, timeout, resolver=None, routes=None, require_upstream=False):
     ping = 'ping' in endpoint
     host = endpoint['ping'] if ping else urlsplit(endpoint['url']).hostname
     started = time.monotonic()
+    if host == '@gateway':
+        host = routes.gateway() if routes else None
+        if host is None:
+            return result('unavailable', 'no_default_gateway')
     try:
         address = resolver.resolve(host, timeout) if resolver else host
     except DNSError as exc:
         return result('unavailable', str(exc))
+    route, blocked = _route_context(routes, address, require_upstream)
+    if blocked:
+        return blocked
     remaining = timeout - (time.monotonic() - started)
     if remaining <= 0:
-        return result('unavailable', 'dns_timeout')
+        return result('unavailable', 'probe_setup_timeout')
     reading = (_ping(address, interface, remaining) if ping else
                _http(endpoint['url'], address, interface, remaining, endpoint.get('expected_body'),
                      endpoint.get('expected_status', 200)))
     if address != host:
         reading['resolved_ipv4'] = address
+    if route:
+        reading['route'] = route
     return reading
 
 
-def measure_speed(settings, interface, resolver=None):
+def measure_speed(settings, interface, resolver=None, routes=None, require_upstream=False):
     host = urlsplit(settings['url']).hostname
     started = time.monotonic()
     try:
         address = resolver.resolve(host, settings['timeout_s']) if resolver else host
     except DNSError as exc:
         return result('unavailable', str(exc))
+    route, blocked = _route_context(routes, address, require_upstream)
+    if blocked:
+        return blocked
     remaining = settings['timeout_s'] - (time.monotonic() - started)
     if remaining <= 0:
         return result('unavailable', 'dns_timeout')
     reading = _http(settings['url'], address, interface, remaining, speed_bytes=settings['bytes'])
+    if route:
+        reading['route'] = route
     if 'mbps' in reading and reading['mbps'] < settings['min_mbps']:
         return {**reading, 'result': 'fail', 'reason': 'below_speed_threshold'}
     if reading['result'] != 'pass':

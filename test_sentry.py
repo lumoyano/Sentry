@@ -98,6 +98,24 @@ class IncidentsTest(unittest.TestCase):
                 storage.add_sample(db, second, {'checks': checks, 'missed_rounds': 0}, 2, 2)
             self.assertEqual([item['target'] for item in storage.incidents(db, 5)], ['server'])
 
+    def test_same_host_can_be_reachable_through_one_profile_when_the_other_is_blocked(self):
+        other = self.path.with_name('other.sqlite3')
+        storage.initialize(other)
+        endpoint = {'name': 'server', 'role': 'host', 'ping': '192.0.2.248'}
+        profiles = {'wlan0': {'database': self.path, 'interface': 'wlan0', 'endpoints': [endpoint],
+                             'configuration_id': 'wifi', 'interval_s': 5, 'speed': None},
+                    'eth0': {'database': other, 'interface': 'eth0', 'endpoints': [endpoint],
+                             'configuration_id': 'wired', 'interval_s': 5, 'speed': None}}
+        for key, state, reason in (('wlan0', 'pass', None), ('eth0', 'skipped', 'upstream_path_unverified')):
+            profile = profiles[key]
+            with closing(storage.connect(profile['database'])) as db, db:
+                storage.add_sample(db, 10, {'checks': {'server': probes.result(state, reason)},
+                                            'configuration_id': profile['configuration_id'], 'missed_rounds': 0}, 2, 2)
+        group = monitor.paths_overview(profiles, 11)['targets'][0]
+        self.assertEqual(group['state'], 'reachable_degraded')
+        self.assertEqual(group['paths']['wlan0']['result'], 'pass')
+        self.assertEqual(group['paths']['eth0']['reason'], 'upstream_path_unverified')
+
     def test_switching_to_status_only_closes_an_open_incident_without_claiming_recovery(self):
         with closing(storage.connect(self.path)) as db, db:
             self.sample(db, 10, 'fail')
@@ -175,6 +193,57 @@ class IncidentsTest(unittest.TestCase):
 
 
 class ScheduleTest(unittest.TestCase):
+    def test_explicit_inventory_loads_every_host_and_supports_a_dynamic_gateway(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'hosts.toml').write_text('[[endpoints]]\nname="server"\nrole="host"\nping="192.0.2.20"\n')
+            path = root / 'profile.toml'
+            path.write_text('interface="eth0"\nendpoints_file="hosts.toml"\n'
+                            'allowed_ipv4_subnets=["192.0.2.0/24","198.51.100.0/24"]\nroute_anchor="upstream"\n'
+                            'endpoint_intervals={server=30}\n'
+                            '[[endpoints]]\nname="gateway"\nrole="gateway"\nping="@gateway"\n'
+                            '[[endpoints]]\nname="upstream"\nrole="gateway"\nping="192.0.2.1"\n')
+            settings = config.load(path)
+            self.assertEqual([item['name'] for item in settings['endpoints']], ['gateway', 'upstream', 'server'])
+            self.assertEqual(settings['endpoints'][2]['interval_s'], 30)
+            self.assertTrue(telemetry.in_configured_subnet(settings, ['198.51.100.17']))
+            self.assertFalse(telemetry.in_configured_subnet(settings, ['203.0.113.131']))
+
+    def test_routed_targets_wait_for_upstream_while_the_local_gateway_is_tested(self):
+        routes = telemetry.RouteInspector('eth0')
+        endpoints = [{'name': 'server', 'ping': '192.0.2.20'}, {'name': 'local', 'ping': '@gateway'},
+                     {'name': 'upstream', 'ping': '192.0.2.1'}]
+        settings = {'interface': 'eth0', 'route_anchor': 'upstream', 'interval_s': 5,
+                    'probe_timeout_s': 1, 'endpoints': endpoints}
+        def ip_rows(*args):
+            if args[1] == 'show':
+                return [{'gateway': '198.51.100.1', 'metric': 100}]
+            row = {'dev': 'eth0', 'prefsrc': '198.51.100.21'}
+            if args[2].startswith('192.0.2.'):
+                row['gateway'] = '198.51.100.1'
+            return [row]
+        with patch('telemetry._ip_json', side_effect=ip_rows) as kernel, \
+                patch('probes.carrier', return_value=probes.result('pass')), patch('probes._ping') as ping:
+            ping.side_effect = lambda ip, *_: probes.result('fail' if ip == '192.0.2.1' else 'pass')
+            blocked = monitor.round_checks(settings, None, routes=routes)
+            self.assertEqual([call.args[0] for call in ping.call_args_list], ['192.0.2.1', '198.51.100.1'])
+            self.assertEqual(blocked['server']['reason'], 'upstream_path_unverified')
+            self.assertEqual(blocked['local']['route']['kind'], 'on_link')
+            lookups = kernel.call_count
+            ping.side_effect = lambda *_: probes.result('pass')
+            recovered = monitor.round_checks(settings, None, routes=routes)
+            self.assertEqual(kernel.call_count, lookups)
+        self.assertEqual(recovered['server']['result'], 'pass')
+        self.assertEqual(recovered['server']['route']['next_hop'], '198.51.100.1')
+
+    def test_passive_neighbors_do_not_include_mac_or_unresolved_entries(self):
+        with patch('telemetry._ip_json', return_value=[
+            {'dst': '192.0.2.1', 'lladdr': 'aa:bb:cc:dd:ee:ff', 'state': ['STALE']},
+            {'dst': '192.0.2.2', 'state': ['FAILED']},
+        ]) as kernel:
+            result = telemetry.neighbors('eth0')
+        kernel.assert_called_once_with('neigh', 'show', 'dev', 'eth0')
+        self.assertEqual(result, [{'ipv4': '192.0.2.1', 'state': ['STALE']}])
     def test_status_policy_is_validated_without_changing_measurement_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.toml'

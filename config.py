@@ -48,7 +48,7 @@ def load(path):
         'failure_confirmations', 'recovery_confirmations', 'raw_retention_days',
         'hourly_interval_s', 'hourly_speed', 'baseline_hour', 'endpoints', 'speed',
         'connection_name', 'connection_medium', 'record_ssid', 'dns_server',
-        'required_ipv4_subnet',
+        'required_ipv4_subnet', 'allowed_ipv4_subnets', 'endpoints_file', 'endpoint_intervals', 'route_anchor',
     }
     if unknown:
         raise ValueError(f'Unknown settings: {", ".join(sorted(unknown))}')
@@ -70,6 +70,15 @@ def load(path):
         if not interface or not isinstance(required_subnet, str) or '/' not in required_subnet:
             raise ValueError('required_ipv4_subnet needs an interface and IPv4 prefix in CIDR form')
         required_subnet = ipaddress.IPv4Network(required_subnet)
+    allowed_subnets = raw.get('allowed_ipv4_subnets')
+    if allowed_subnets is not None:
+        if (required_subnet is not None or not interface or not isinstance(allowed_subnets, list)
+                or not 1 <= len(allowed_subnets) <= 8
+                or any(not isinstance(item, str) or '/' not in item for item in allowed_subnets)):
+            raise ValueError('allowed_ipv4_subnets needs an interface and 1–8 CIDR prefixes, without required_ipv4_subnet')
+        allowed_subnets = tuple(ipaddress.IPv4Network(item) for item in allowed_subnets)
+    else:
+        allowed_subnets = (required_subnet,) if required_subnet else ()
     dns_server = raw.get('dns_server')
     if dns_server is not None:
         if not isinstance(dns_server, str):
@@ -81,9 +90,23 @@ def load(path):
     if type(raw.get('hourly_speed', False)) is not bool:
         raise ValueError('hourly_speed must be true or false')
     endpoints = raw.get('endpoints', [])
-    if not isinstance(endpoints, list) or not 1 <= len(endpoints) <= 16:
-        raise ValueError('Configure 1–16 endpoints')
+    if not isinstance(endpoints, list):
+        raise ValueError('endpoints must be an array of tables')
+    if 'endpoints_file' in raw:
+        inventory_path = raw['endpoints_file']
+        if not isinstance(inventory_path, str) or not inventory_path.strip():
+            raise ValueError('endpoints_file must be a TOML file path')
+        with (path.parent / inventory_path).open('rb') as handle:
+            inventory = tomllib.load(handle)
+        if set(inventory) != {'endpoints'} or not isinstance(inventory['endpoints'], list):
+            raise ValueError('endpoints_file must contain only [[endpoints]] entries')
+        endpoints = [*endpoints, *inventory['endpoints']]
+    if not 1 <= len(endpoints) <= 64:
+        raise ValueError('Configure 1–64 endpoints')
     interval = _number(raw, 'interval_s', 5, 1, 60, (int,))
+    interval_overrides = raw.get('endpoint_intervals', {})
+    if not isinstance(interval_overrides, dict):
+        raise ValueError('endpoint_intervals must map endpoint names to intervals in seconds')
     seen = {'ethernet', 'wifi', 'speed_peer'}
     for endpoint in endpoints:
         if not isinstance(endpoint, dict) or set(endpoint) - {
@@ -102,11 +125,17 @@ def load(path):
             raise ValueError(f'{name}: label must be 1–60 printable characters')
         if endpoint.get('role') not in ('gateway', 'uplink', 'host', 'service') or ('ping' in endpoint) == ('url' in endpoint):
             raise ValueError(f'{name} needs a valid role and exactly one ping target or HTTP(S) URL')
+        if name in interval_overrides:
+            endpoint['interval_s'] = interval_overrides[name]
         cadence = _number(endpoint, 'interval_s', interval, interval, 86400, (int,))
         if cadence % interval:
             raise ValueError(f'{name}: interval_s must be a multiple of the collector interval ({interval})')
         if 'ping' in endpoint:
-            _validate_host(endpoint['ping'], dns_server)
+            if endpoint['ping'] == '@gateway':
+                if endpoint['role'] != 'gateway' or 'hourly_url' in endpoint:
+                    raise ValueError(f'{name}: @gateway is for an interface gateway ping')
+            else:
+                _validate_host(endpoint['ping'], dns_server)
             if not interface or {'expected_body', 'expected_status'} & endpoint.keys():
                 raise ValueError(f'{name}: ping requires an interface and accepts no HTTP expectations')
         else:
@@ -123,6 +152,13 @@ def load(path):
             body = endpoint.get(key, '')
             if not isinstance(body, str) or len(body.encode()) > 256:
                 raise ValueError(f'{name}: {key} must be at most 256 bytes')
+    if set(interval_overrides) - seen or {'ethernet', 'wifi', 'speed_peer'} & interval_overrides.keys():
+        raise ValueError('endpoint_intervals must use configured endpoint names')
+    route_anchor = raw.get('route_anchor')
+    if route_anchor is not None and (not interface or not any(
+            item['name'] == route_anchor and item['role'] == 'gateway' and 'ping' in item
+            and item['ping'] != '@gateway' and 'hourly_url' not in item for item in endpoints)):
+        raise ValueError('route_anchor must name a configured gateway ping to the upstream network')
     speed = raw.get('speed')
     if speed is not None:
         if not isinstance(speed, dict) or set(speed) - {
@@ -155,7 +191,8 @@ def load(path):
         'database': (path.parent / database).resolve(), 'interface': interface, 'endpoints': endpoints,
         'configuration_id': configuration_id,
         'connection_name': connection_name, 'connection_medium': medium, 'record_ssid': raw.get('record_ssid', False),
-        'dns_server': dns_server, 'required_ipv4_subnet': required_subnet,
+        'dns_server': dns_server, 'required_ipv4_subnet': required_subnet, 'allowed_ipv4_subnets': allowed_subnets,
+        'route_anchor': route_anchor,
         'interval_s': interval, 'probe_timeout_s': _number(raw, 'probe_timeout_s', 1, 0.05, min(interval, 5), (int, float)),
         'latency_threshold_ms': _number(raw, 'latency_threshold_ms', 250, 1, 60000, (int, float)),
         'failure_confirmations': _number(raw, 'failure_confirmations', 2, 1, 10, (int,)),
