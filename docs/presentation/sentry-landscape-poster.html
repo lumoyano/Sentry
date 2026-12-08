@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sentry | Network Monitor</title>
+  <style>
+    @page { size: 24in 18in; margin: 0; }
+
+    :root {
+      --paper: #fbfaf5;
+      --ink: #17252a;
+      --muted: #415358;
+      --blue: #1f409b;
+      --blue-pale: #e8eefc;
+      --line: #a7b2b6;
+    }
+
+    * { box-sizing: border-box; }
+    html { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    body { margin: 0; background: #dfdfda; color: var(--ink); font-family: "Segoe UI", Arial, sans-serif; }
+    h1, h2, p, figure { margin: 0; }
+    main { width: 24in; height: 18in; margin: auto; padding: 84px 106px; background: var(--paper); }
+
+    .masthead { display: flex; justify-content: space-between; align-items: flex-end; gap: 75px; padding-bottom: 72px; border-bottom: 4px solid var(--ink); }
+    .masthead h1 { margin-left: -10px; font-size: 242px; line-height: .86; font-weight: 800; letter-spacing: -.025em; }
+    .descriptor { padding-bottom: 8px; text-align: right; }
+    .descriptor .subtitle { color: var(--blue); font-size: 77px; line-height: 1.04; font-weight: 730; letter-spacing: -.035em; }
+    .descriptor .tagline { margin-top: 13px; color: var(--muted); font-size: 35px; line-height: 1.15; }
+
+    .lineup { margin-top: 35px; border-bottom: 3px solid var(--line); padding-bottom: 29px; }
+    .lineup img { display: block; width: 100%; height: 614px; object-fit: cover; object-position: center; mix-blend-mode: multiply; }
+    .lineup figcaption { display: grid; grid-template-columns: repeat(4, 1fr); margin: 6px 0 0 55px; color: var(--muted); text-align: center; }
+    .lineup figcaption, .mode-kicker { font: 700 28px/1.2 Consolas, "Courier New", monospace; text-transform: uppercase; letter-spacing: .075em; }
+
+    .modes { display: grid; grid-template-columns: 1fr 1fr; gap: 46px; margin-top: 43px; }
+    .mode { padding: 40px 44px 44px; background: var(--blue-pale); border-top: 8px solid var(--blue); }
+    .mode--quick { background: #eef0eb; border-top-color: #52645c; }
+    .mode-kicker { color: var(--blue); }
+    .mode--quick .mode-kicker { color: #394f46; }
+    .mode h2 { margin-top: 13px; font-size: 67px; line-height: 1.04; letter-spacing: -.043em; font-weight: 760; }
+    .mode .description { margin-top: 21px; font-size: 42px; line-height: 1.26; }
+    .mode .detail { margin-top: 18px; color: var(--muted); font-size: 32px; line-height: 1.28; }
+
+    .stack { margin-top: 31px; color: var(--muted); font: 700 27px/1.25 Consolas, "Courier New", monospace; letter-spacing: .065em; text-transform: uppercase; }
+
+    @media screen and (max-width: 2303px) {
+      main { zoom: calc(100vw / 2304px); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <h1>Sentry</h1>
+      <div class="descriptor">
+        <p class="subtitle">Network Monitor</p>
+        <p class="tagline">Troubleshoot on hardware you already have.</p>
+      </div>
+    </header>
+
+    <figure class="lineup" aria-label="Examples of Linux hosts">
+      <img src="sentry-hardware-lineup.jpg" alt="Line drawings of an older laptop, a single-board computer, a mini PC, and a desktop tower">
+      <figcaption>
+        <span>Laptop</span>
+        <span>Single-board computer</span>
+        <span>Mini PC</span>
+        <span>Desktop</span>
+      </figcaption>
+    </figure>
+
+    <div class="modes">
+      <section class="mode" aria-labelledby="monitor-heading">
+        <p class="mode-kicker">Continuous monitoring</p>
+        <h2 id="monitor-heading">Sentry mode</h2>
+        <p class="description">Set it up once and leave it running on Wi-Fi or Ethernet. Chart reachability and latency with a live dashboard feed.</p>
+        <p class="detail">Manage targets and schedules in the desktop admin console.</p>
+      </section>
+      <section class="mode mode--quick" aria-labelledby="quick-heading">
+        <p class="mode-kicker">On-demand diagnostics</p>
+        <h2 id="quick-heading">On-the-go checks</h2>
+        <p class="description">Plug into Ethernet or join Wi-Fi. See whether the link is up, the gateway responds, and a service is reachable.</p>
+        <p class="detail">Run a check without setting up a collector.</p>
+      </section>
+    </div>
+
+    <p class="stack">Built with open-source tools · Python 3.11+ · Debian Linux</p>
+  </main>
+</body>
+</html>
