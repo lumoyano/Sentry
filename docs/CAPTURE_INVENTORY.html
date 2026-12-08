@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sentry capture inventory</title>
+<style>
+  :root { color-scheme: light; font: 15px/1.55 system-ui, sans-serif; color: #20252a; background: #f2f3f5; }
+  * { box-sizing: border-box; }
+  body { max-width: 1100px; margin: auto; padding: 24px; }
+  h1 { font-size: 1.8rem; margin: 0; }
+  h2 { font-size: 1.35rem; margin: 0 0 .55rem; }
+  h3 { font-size: 1.05rem; margin-top: 1.35rem; }
+  header p { margin: .4rem 0 1rem; }
+  code { overflow-wrap: anywhere; font-size: .91em; color: #153f5a; }
+  a { color: #005187; }
+  nav { display: flex; flex-wrap: wrap; gap: 3px; margin-bottom: -1px; position: relative; }
+  button { font: inherit; color: inherit; background: #e7e9eb; border: 1px solid #aeb6bf; padding: 5px 10px; cursor: pointer; }
+  button[aria-selected="true"] { background: #fff; border-bottom-color: #fff; font-weight: 650; color: #12456b; }
+  :focus-visible { outline: 2px solid #226697; outline-offset: 2px; }
+  section { padding: 18px 20px 22px; border: 1px solid #aeb6bf; background: #fff; }
+  section + section { margin-top: .85rem; }
+  [hidden] { display: none; }
+  ul, ol { padding-inline-start: 1.5rem; }
+  li { margin-block: .24rem; }
+  .tree, .tree ul { list-style: none; padding-inline-start: 1.25rem; }
+  .tree ul { border-inline-start: 1px solid #bec9d3; margin-inline-start: .25rem; }
+  .tree li { position: relative; }
+  .tree ul > li::before { position: absolute; content: ''; border-top: 1px solid #bec9d3; width: .8rem; left: -1.25rem; top: .8em; }
+  .note { padding: 7px 11px; border-left: 3px solid #467898; background: #edf4f8; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; vertical-align: top; border: 1px solid #c7ced6; padding: 6px 9px; }
+  th { background: #edf0f3; }
+  .scroll { overflow-x: auto; }
+  @media (max-width: 560px) { body { padding: 12px; } section { padding: 12px; } }
+</style>
+<script defer>
+  document.addEventListener('DOMContentLoaded', () => {
+    const tabs = [...document.querySelectorAll('[role=tab]')];
+    function select(index, focus = false) {
+      tabs.forEach((tab, i) => {
+        const selected = i === index;
+        tab.setAttribute('aria-selected', String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        document.getElementById(tab.getAttribute('aria-controls')).hidden = !selected;
+      });
+      if (focus) tabs[index].focus();
+    }
+    tabs.forEach((tab, index) => {
+      tab.addEventListener('click', () => select(index));
+      tab.addEventListener('keydown', event => {
+        const next = {ArrowLeft: (index + tabs.length - 1) % tabs.length,
+          ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1}[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        select(next, true);
+      });
+    });
+    select(0);
+    document.querySelector('nav').hidden = false;
+  });
+</script>
+</head>
+<body>
+<header>
+  <h1>Sentry capture inventory</h1>
+  <p>Menu tree, captured fields, storage, and demo evidence. Reviewed December 8, 2026.</p>
+</header>
+<nav role="tablist" aria-label="Capture inventory" hidden>
+  <button id="tab-tree" role="tab" aria-controls="tree">Menu tree</button>
+  <button id="tab-checks" role="tab" aria-controls="checks">Regular checks</button>
+  <button id="tab-links" role="tab" aria-controls="links">Connections</button>
+  <button id="tab-diag" role="tab" aria-controls="diag">Diagnostics</button>
+  <button id="tab-events" role="tab" aria-controls="events">Incidents</button>
+  <button id="tab-field" role="tab" aria-controls="field">Field tools</button>
+  <button id="tab-storage" role="tab" aria-controls="storage">Storage &amp; API</button>
+  <button id="tab-demo" role="tab" aria-controls="demo">Demo evidence</button>
+</nav>
+<main>
+<section id="tree" role="tabpanel" aria-labelledby="tab-tree" tabindex="0">
+  <h2>Menu tree</h2>
+  <p>Proposed data GUI menu names. Select one connection for per-profile data, or view both paths together under Connections.</p>
+  <ul class="tree">
+    <li><strong>Sentry</strong>
+      <ul>
+        <li><strong>Connections</strong>
+          <ul><li>Profiles and freshness → latest stored sample</li><li>Routes and redundant paths → latest result per target and interface</li><li>Link and local neighbors → connection metadata and kernel neighbor snapshots</li></ul>
+        </li>
+        <li><strong>Regular checks</strong>
+          <ul><li>Latest by target → <code>latest_checks</code></li><li>Recent rounds → <code>samples</code></li><li>Five-minute summary → derived from <code>samples</code></li></ul>
+        </li>
+        <li><strong>Diagnostics</strong>
+          <ul><li>Hourly and triggered runs → <code>diagnostics</code></li><li>Speed measurements and budget → speed attempts in <code>diagnostics</code></li><li>Daily and manual baselines → retained baseline rows and derived comparisons</li></ul>
+        </li>
+        <li><strong>Incidents</strong>
+          <ul><li>Open and closed incidents → <code>incidents</code></li><li>Collection gaps → <code>collection_gaps</code></li><li>Closed reports → retained snapshots and Markdown export</li></ul>
+        </li>
+        <li><strong>Field tools</strong>
+          <ul><li>Network check, trace, Wi-Fi, DNS, and local throughput → on-demand command output</li><li>Single-IP observation and before/after comparisons → operator-saved JSON</li></ul>
+        </li>
+        <li><strong>Administration</strong>
+          <ul><li>Native desktop app → profiles, targets, schedules, collector services, and dashboard publishing</li></ul>
+        </li>
+      </ul>
+    </li>
+  </ul>
+  <p class="note">The GUI can read the collector tabs through the existing data API. Field commands currently have a CLI and optional JSON exports.</p>
+</section>
+
+<section id="checks" role="tabpanel" aria-labelledby="tab-checks" tabindex="0">
+  <h2>Regular checks</h2>
+  <div class="scroll"><table>
+    <thead><tr><th scope="col">List</th><th scope="col">Recorded fields</th><th scope="col">Source</th></tr></thead>
+    <tbody>
+      <tr><td>Round history</td><td>Round ID and UTC time, due checks, flagged and slow targets, missed rounds, connection snapshot, configuration identity.</td><td><code>/v1/samples</code></td></tr>
+      <tr><td>Target result</td><td>Target ID and configured label, pass/fail/skipped/unavailable, failure or skip reason, measured latency, HTTP status when available, resolved address, route, and incident policy.</td><td><code>/v1/samples</code>, <code>/v1/status</code></td></tr>
+      <tr><td>Latest by target</td><td>Gateway, uplink, hosts and application services as configured. Show each target’s own timestamp, freshness and scheduled interval.</td><td><code>/v1/status</code></td></tr>
+      <tr><td>Five-minute summary</td><td>Attempts, passes and failures, skipped/unavailable checks, successful latency median and p95. Ping targets also expose per-path no-echo rate and median absolute RTT change with the number of pairs.</td><td><code>/v1/summary</code></td></tr>
+    </tbody>
+  </table></div>
+  <p>The default round interval is five seconds. Targets can have longer intervals and appear only in rounds when due. Keep missing measurements distinct from a zero result.</p>
+  <p class="note">Saved wired bench example, Dec 5 at 10:55:39 p.m. MST. Carrier passed, gateway replied in 3.73 ms, and the two application checks passed in 7.00 ms and 5.13 ms.</p>
+</section>
+
+<section id="links" role="tabpanel" aria-labelledby="tab-links" tabindex="0">
+  <h2>Connections and paths</h2>
+  <ul>
+    <li><strong>Profile</strong> — profile and interface name, medium, IPv4, gateway, carrier, active or standby capture state, and last saved observation.</li>
+    <li><strong>Target path</strong> — destination and source IPv4, interface, direct or routed path, next hop, reachability, and the reason a routed check was skipped.</li>
+    <li><strong>Pi Wi-Fi association</strong> — associated state, radio signal in dBm, frequency, negotiated receive/transmit rates, and optional SSID.</li>
+    <li><strong>Interface activity</strong> — bytes, drops and errors; interval rates computed from counter deltas. Negotiated link rates and measured HTTP throughput are available as separate values.</li>
+    <li><strong>Neighbors</strong> — recent IPv4 entries from the Pi’s kernel cache. Values can age out between snapshots.</li>
+  </ul>
+  <p>API routes: <code>/v1/connections</code>, <code>/v1/status</code>, <code>/v1/paths</code>, <code>/v1/summary</code>, <code>/v1/neighbors</code>.</p>
+</section>
+
+<section id="diag" role="tabpanel" aria-labelledby="tab-diag" tabindex="0">
+  <h2>Diagnostics, speed and baselines</h2>
+  <ul>
+    <li><strong>Run history</strong> — run type and slot, started/completed time, contributing regular checks and times, trigger targets, per-target summary, functional HTTP results and speed skip reason. Hourly functional checks require a configured <code>hourly_url</code>.</li>
+    <li><strong>Speed test</strong> — configured HTTP peer, queue and skip reason, cooldown and rolling attempt budget, transfer bytes, elapsed time, completeness and measured download Mbps. Baseline speed tests appear in the diagnostic history when run.</li>
+    <li><strong>Baseline windows</strong> — daily or manual window, expected and observed rounds, coverage, usable/degraded/partial/missing state, path-specific latency and results, and Wi-Fi statistics where available.</li>
+    <li><strong>Baseline comparison</strong> — recent median against a matching usable path’s median and p95, delta, sample count, and an advisory threshold when enough latency samples exist. Incident thresholds stay operator-configured.</li>
+  </ul>
+  <p>API routes: <code>/v1/diagnostics</code>, <code>/v1/speed</code>, <code>/v1/baselines</code>, <code>/v1/baseline-status</code>, <code>/v1/baseline-comparison</code>.</p>
+  <p class="note">Saved examples. The Dec 5 Wi-Fi transfer measured 54.07 Mbps for 2 MiB to its configured peer. The Dec 6 manual baseline captured 353 of 360 rounds on each profile, with both windows marked usable.</p>
+</section>
+
+<section id="events" role="tabpanel" aria-labelledby="tab-events" tabindex="0">
+  <h2>Incidents, gaps and reports</h2>
+  <ul>
+    <li><strong>Incident list</strong> — ID, target, event kind, open/closed state, first observation of confirmed failure and recovery, coverage and observed window. Target policy controls whether failures can open an incident.</li>
+    <li><strong>Incident details</strong> — opening and recovery readings, surrounding checks and gaps, with duration bounds when the observations support them. A collector gap can leave actual outage duration unknown.</li>
+    <li><strong>Collection gaps</strong> — last and next saved sample times, interval and reason. This represents a gap in collection.</li>
+    <li><strong>Closed report</strong> — Markdown export backed by the retained evidence. Incident IDs belong to their profile.</li>
+  </ul>
+  <p>API routes: <code>/v1/incidents</code>, <code>/v1/incidents/{id}/report</code>, <code>/v1/gaps</code>.</p>
+</section>
+
+<section id="field" role="tabpanel" aria-labelledby="tab-field" tabindex="0">
+  <h2>On-demand field tools</h2>
+  <div class="scroll"><table><thead><tr><th scope="col">Command</th><th scope="col">Output</th></tr></thead><tbody>
+    <tr><td><code>network-check</code></td><td>Carrier, speed/duplex, IP/subnet, gateway, DNS, DHCP, LLDP switch/port/PVID when advertised, interface counters, route, and applicable ICMP/TCP/TLS/HTTP stages. Expectations show match, mismatch, or unknown.</td></tr>
+    <tr><td><code>trace-path</code></td><td>Selected interface, route, numbered responding or silent hops, and destination result. Firewall identity remains unknown from hop replies.</td></tr>
+    <tr><td><code>wifi-survey</code></td><td>Current association, access point list, channel, signal, security, and driver retry/failure counters when available. A fresh scan is explicit.</td></tr>
+    <tr><td><code>local-devices</code>, <code>observe-neighbor</code></td><td>Cached IPv4 presence or one address’s MAC and cache state. Saved pairs can show changes.</td></tr>
+    <tr><td><code>compare-dns</code>, <code>lan-throughput</code></td><td>One name against two explicit resolvers, or a bounded upload/download to one on-link iperf3 peer.</td></tr>
+    <tr><td><code>compare-snapshots</code></td><td>Field-level differences or one IP’s before/after MAC observations.</td></tr>
+  </tbody></table></div>
+  <p>Output lives in the terminal or in JSON files the operator saves. See the <a href="NETWORK_CHECK.md">Network Check guide</a>.</p>
+</section>
+
+<section id="storage" role="tabpanel" aria-labelledby="tab-storage" tabindex="0">
+  <h2>Storage and API</h2>
+  <ul class="tree"><li><strong>Pi deployment</strong><ul>
+    <li><strong>One SQLite database per collector profile</strong><ul>
+      <li><code>samples</code> → timestamped JSON payloads for regular rounds</li>
+      <li><code>latest_checks</code> → one current saved reading per target, with configuration identity</li>
+      <li><code>diagnostics</code> → runtime state, measurements, baseline windows and speed attempts</li>
+      <li><code>incidents</code> and <code>tracking</code> → retained incident evidence and internal confirmation state</li>
+      <li><code>collection_gaps</code> → intervals between observations and their reason</li>
+    </ul></li>
+    <li><strong>Local settings and requests</strong><ul><li>Profile TOML and optional shared target inventory</li><li>Pending speed and baseline requests in sidecar files</li><li>Dashboard feed settings and access token stored separately from measurements</li></ul></li>
+    <li><strong>Read-only data surface</strong><ul><li>JSON routes under <code>/v1/</code>; profile routes accept <code>?profile=wlan0</code> or <code>?profile=eth0</code></li><li>List endpoints accept <code>limit</code> from 1 to 120; incident reports export Markdown</li><li>Desktop admin controls publication through a separate token-protected listener</li></ul></li>
+  </ul></li></ul>
+  <p>Regular rounds and non-baseline diagnostics are pruned after the configured retention period, seven days by default. Baseline and incident evidence are retained. See <a href="../storage.py">storage implementation</a>, <a href="../monitor.py">API routes</a>, and <a href="ADMIN.md">desktop setup</a>.</p>
+</section>
+
+<section id="demo" role="tabpanel" aria-labelledby="tab-demo" tabindex="0">
+  <h2>Demo evidence for December 9</h2>
+  <p class="note">Evidence shown here is from saved December 5–6 captures and the current code. The Pi’s home Wi-Fi address could not be reached by SSH from the workstation on December 8. Live bench status is unverified.</p>
+  <div class="scroll"><table><thead><tr><th scope="col">Scenario</th><th scope="col">What to show</th><th scope="col">Readiness</th></tr></thead><tbody>
+    <tr><td>Healthy wired bench</td><td>Carrier, gateway, and both Windows service readiness checks pass. Show the path in Connections.</td><td>Saved sample available. Recheck the bench addresses and simulator before the demo.</td></tr>
+    <tr><td>One app fails, then recovers</td><td>One readiness check fails while the second service still passes. Show the incident, recovery and closed report.</td><td>Saved controlled incident available. Rehearse with the current profile and capture fresh timing.</td></tr>
+    <tr><td>Application failure behind healthy readiness</td><td>Show the regular readiness check passing while a functional HTTP check fails in diagnostics.</td><td>Simulator supports this case. Confirm the profile’s functional URL and diagnostic cadence.</td></tr>
+    <tr><td>Latency and bounded throughput</td><td>Show a delayed service in Regular checks and a configured transfer in Diagnostics. The speed budget can defer a test.</td><td>Saved speed result available. Confirm peer, budget, and simulator mode before presenting.</td></tr>
+    <tr><td>Baseline evidence</td><td>Show the saved usable baseline and a recent-vs-baseline comparison for a matching route.</td><td>Saved usable baseline on both profiles. Verify the current Pi has a comparable window before using live output.</td></tr>
+  </tbody></table></div>
+  <p>Bench wiring, simulator controls, and expected outcomes are in the <a href="WIRED_HOST.md">wired-host guide</a>.</p>
+</section>
+</main>
+</body>
+</html>
