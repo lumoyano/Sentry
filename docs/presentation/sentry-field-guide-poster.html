@@ -29,7 +29,8 @@
     .feature h2 { font-family: Georgia, "Times New Roman", serif; font-size: 108px; line-height: .98; font-weight: 400; letter-spacing: -.043em; }
     .feature h2 span { color: var(--blue); }
     .feature .intro { max-width: 560px; margin-top: 35px; font-size: 41px; line-height: 1.28; }
-    .frequency { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 25px; max-width: 560px; margin-top: 54px; padding: 24px 0; border-block: 2px solid #a9b5b1; }
+    .platform { max-width: 560px; margin-top: 37px; color: var(--blue); line-height: 1.45; }
+    .frequency { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 25px; max-width: 560px; margin-top: 24px; padding: 24px 0; border-block: 2px solid #a9b5b1; }
     .frequency strong { color: var(--blue); font-size: 61px; line-height: 1; letter-spacing: -.045em; white-space: nowrap; }
     .frequency span { color: var(--muted); font-size: 29px; line-height: 1.2; }
     .hardware img { display: block; width: 760px; height: auto; margin-left: auto; mix-blend-mode: multiply; }
@@ -58,12 +59,13 @@
     <section class="feature" aria-labelledby="hook">
       <div>
         <h2 id="hook">Find the break<br> <span>in the path.</span></h2>
-        <p class="intro">A Raspberry Pi 5 checks the Ethernet link, gateway, and configured services to show where connectivity failed.</p>
+        <p class="intro">Give a spare computer a new job. Sentry checks the Ethernet link, gateway, and configured services.</p>
+        <p class="label platform">Built with open-source tools<br>Python 3.11+ · Debian Linux</p>
         <p class="frequency"><strong>5 sec</strong><span>Default interval between checks</span></p>
       </div>
       <figure class="hardware">
-        <img src="sentry-pi-illustration.jpg" alt="Ink illustration of a Raspberry Pi board with a looping blue Ethernet cable">
-        <figcaption>Raspberry Pi 5 · Hardware illustration</figcaption>
+        <img src="sentry-hardware-illustration.jpg" alt="Ink illustration of a used office PC and a single-board computer with a looping blue Ethernet cable">
+        <figcaption>Repurposed PC and single-board computer</figcaption>
       </figure>
     </section>
 
