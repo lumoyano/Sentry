@@ -30,19 +30,17 @@
       background: var(--paper);
     }
 
-    .eyebrow, .photo-caption, .section-label {
+    .photo-caption, .section-label {
       font: 700 25px/1.2 Consolas, "Courier New", monospace;
       letter-spacing: .12em;
       text-transform: uppercase;
     }
 
-    .eyebrow { display: flex; align-items: center; gap: 19px; color: var(--muted); }
-    .eyebrow::before { content: ""; width: 20px; height: 20px; background: var(--orange); }
-    h1 { margin: 26px 0 0 -8px; font-size: 230px; line-height: .92; font-weight: 800; letter-spacing: -.03em; }
+    h1 { margin: 35px 0 0 -8px; font-size: 230px; line-height: .92; font-weight: 800; letter-spacing: -.03em; }
     .subtitle { margin-top: 43px; font-size: 75px; line-height: 1.04; font-weight: 650; letter-spacing: -.035em; }
     .lede { margin-top: 24px; color: var(--muted); font-size: 36px; line-height: 1.24; }
 
-    .hero { margin-top: 42px; background: var(--dark); }
+    .hero { margin-top: 63px; background: var(--dark); }
     .hero img { display: block; width: 100%; height: 799px; object-fit: cover; object-position: center; }
     .photo-caption { padding: 19px 32px; color: #f4f6e8; font-size: 22px; }
 
@@ -84,7 +82,6 @@
 <body>
   <main class="poster">
     <header>
-      <p class="eyebrow">Final project presentation</p>
       <h1>Sentry</h1>
       <p class="subtitle">Network Outage Monitor</p>
       <p class="lede">A Raspberry Pi that tracks outages and records what happened.</p>
