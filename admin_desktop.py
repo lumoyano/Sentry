@@ -2,6 +2,7 @@
 
 import argparse
 import http.client
+import json
 import queue
 import re
 import threading
@@ -473,15 +474,51 @@ class Desktop:
             grid.bind('<Return>', activate)
         return selected
 
+    def event_table(self, columns, records, cells, *, title, parent=None, payload=None):
+        profile = self.profile
+        detail = payload or (lambda record: record)
+        return self.table(columns, [cells(record) for record in records], parent=parent,
+                          open_row=lambda index: self.show_event(title, detail(records[index]), profile))
+
+    def show_event(self, title, record, profile=None):
+        payload = {'profile': profile, 'data': record} if profile else record
+        encoded = json.dumps(payload, indent=2, ensure_ascii=False)
+        window = tk.Toplevel(self.root)
+        window.title(title)
+        window.transient(self.root)
+        window.geometry('760x510')
+        window.minsize(440, 250)
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(0, weight=1)
+        view = tk.Text(window, wrap='none', font='TkFixedFont', padx=8, pady=6)
+        vertical = ttk.Scrollbar(window, command=view.yview)
+        horizontal = ttk.Scrollbar(window, orient='horizontal', command=view.xview)
+        view.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
+        view.insert('1.0', encoded)
+        view.configure(state='disabled')
+        view.grid(sticky='nsew', padx=(8, 0), pady=(8, 0))
+        vertical.grid(row=0, column=1, sticky='ns', padx=(0, 8), pady=(8, 0))
+        horizontal.grid(row=1, column=0, sticky='ew', padx=(8, 0))
+        buttons = ttk.Frame(window, padding=8)
+        buttons.grid(row=2, columnspan=2, sticky='ew')
+        ttk.Button(buttons, text='Close', command=window.destroy).pack(side='right')
+        ttk.Button(buttons, text='Copy JSON', command=lambda: self.copy(encoded, 'Event JSON copied')).pack(side='right', padx=6)
+        window.bind('<Escape>', lambda _event: window.destroy())
+        view.focus_set()
+
     def connections(self, connections, _profile, _data):
+        records = list(connections.items())
         self.table(('Profile', 'Interface', 'Status', 'IPv4 address', 'Last observation (UTC)'),
                    [(item['connection']['name'], key, item['status'], ', '.join(item['connection'].get('ipv4') or []),
-                     item.get('last_sample_at')) for key, item in connections.items()])
+                     item.get('last_sample_at')) for key, item in records],
+                   open_row=lambda index: self.show_event('Connection data', records[index][1], records[index][0]))
 
     def paths(self, _connections, _profile, data):
+        records = data['paths']['targets']
         self.table(('Target', 'Status', 'Paths'), [(item['label'], item['state'], ' | '.join(
             f"{key}: {path['result']}" + (f" via {path['route']['next_hop']}" if (path.get('route') or {}).get('next_hop') else '')
-            for key, path in item['paths'].items())) for item in data['paths']['targets']])
+            for key, path in item['paths'].items())) for item in records],
+                   open_row=lambda index: self.show_event('Target path data', records[index]))
 
     def save(self, document, change, editor):
         def saved(result):
@@ -614,34 +651,53 @@ class Desktop:
         book = ttk.Notebook(self.content)
         book.grid(sticky='nsew')
         samples = data['samples']['samples']
-        regular = [(sample['observed_at'], name, reading['result'], reading.get('latency_ms'),
-                    reading.get('http_status'), (reading.get('reason') or '').replace('_', ' '))
-                   for sample in samples for name, reading in sample['checks'].items()]
+        regular = [(sample, name, reading) for sample in samples for name, reading in sample['checks'].items()]
         periodic, baseline, speed = data['diagnostics'], data['baseline-status'], data['speed']
-        for name, headers, rows in (
-            ('Regular checks', ('Observed (UTC)', 'Check', 'Result', 'Latency (ms)', 'HTTP status', 'Reason'), regular),
-            ('Diagnostic runs', ('Started (UTC)', 'Kind', 'Completed (UTC)', 'Applications'),
-             [(entry['started_at'], entry['kind'], entry['completed_at'], ', '.join(
-                 f"{key}: {item['result']}" for key, item in (entry.get('measurements') or {}).get('program_checks', {}).items()))
-              for entry in periodic['diagnostics']]),
-            ('Baselines', ('Kind', 'From (UTC)', 'Through (UTC)', 'Status', 'Rounds'),
-             [(item.get('kind'), item.get('from'), item.get('through'), item.get('state'),
-               f"{item.get('rounds', 0)}/{item.get('expected_rounds', 0)}")
-              for entry in baseline['recent'] if (item := entry.get('measurements'))]),
-            ('Speed tests', ('When (UTC)', 'Kind', 'Result', 'Download (Mbps)'),
-             [(entry['completed_at'] or entry['started_at'], entry['kind'], item.get('result', 'pending'), item.get('mbps'))
-              for entry in speed['tests'] if (item := (entry.get('measurements') or {}).get('speed', {})) is not None]),
-        ):
+
+        def tab_for(name):
             tab = ttk.Frame(book)
             book.add(tab, text=name)
-            self.table(headers, rows, parent=tab)
-            if name == 'Regular checks':
-                summary = f'{len(samples)} recent collection rounds' if samples else 'No regular rounds recorded for this profile yet.'
-                ttk.Label(tab, text=summary).pack(anchor='w', padx=4, pady=4)
-            if name == 'Baselines' and baseline['queued']:
-                ttk.Label(tab, text='A baseline is queued.').pack(anchor='w', padx=4)
-            if name == 'Speed tests' and speed['enabled']:
-                ttk.Label(tab, text=f"Attempts in 24 hours: {speed['budget']['used']}/{speed['budget']['limit']}").pack(anchor='w', padx=4)
+            return tab
+
+        def check_cells(record):
+            sample, name, reading = record
+            return (sample['observed_at'], name, reading['result'], reading.get('latency_ms'),
+                    reading.get('http_status'), (reading.get('reason') or '').replace('_', ' '))
+
+        checks_tab = tab_for('Regular checks')
+        self.event_table(('Observed (UTC)', 'Check', 'Result', 'Latency (ms)', 'HTTP status', 'Reason'), regular, check_cells,
+                         title='Regular check data', parent=checks_tab,
+                         payload=lambda item: {'check': item[1], 'reading': item[2], 'round': item[0]})
+        summary = f'{len(samples)} recent collection rounds' if samples else 'No regular rounds recorded for this profile yet.'
+        ttk.Label(checks_tab, text=summary).pack(anchor='w', padx=4, pady=4)
+
+        self.event_table(('Started (UTC)', 'Kind', 'Completed (UTC)', 'Applications'), periodic['diagnostics'],
+                         lambda entry: (entry['started_at'], entry['kind'], entry['completed_at'], ', '.join(
+                             f"{key}: {item['result']}" for key, item in
+                             (entry.get('measurements') or {}).get('program_checks', {}).items())),
+                         title='Diagnostic run data', parent=tab_for('Diagnostic runs'))
+
+        def baseline_cells(entry):
+            item = entry['measurements']
+            return (item.get('kind'), item.get('from'), item.get('through'), item.get('state'),
+                    f"{item.get('rounds', 0)}/{item.get('expected_rounds', 0)}")
+
+        baseline_tab = tab_for('Baselines')
+        self.event_table(('Kind', 'From (UTC)', 'Through (UTC)', 'Status', 'Rounds'),
+                         [entry for entry in baseline['recent'] if entry.get('measurements')], baseline_cells,
+                         title='Baseline data', parent=baseline_tab)
+        if baseline['queued']:
+            ttk.Label(baseline_tab, text='A baseline is queued.').pack(anchor='w', padx=4)
+
+        speed_tab = tab_for('Speed tests')
+        speed_records = [(entry, item) for entry in speed['tests']
+                         if (item := (entry.get('measurements') or {}).get('speed', {})) is not None]
+        self.event_table(('When (UTC)', 'Kind', 'Result', 'Download (Mbps)'), speed_records,
+                         lambda pair: (pair[0]['completed_at'] or pair[0]['started_at'], pair[0]['kind'],
+                                       pair[1].get('result', 'pending'), pair[1].get('mbps')),
+                         title='Speed test data', parent=speed_tab, payload=lambda pair: pair[0])
+        if speed['enabled']:
+            ttk.Label(speed_tab, text=f"Attempts in 24 hours: {speed['budget']['used']}/{speed['budget']['limit']}").pack(anchor='w', padx=4)
         if profile:
             self.tool('Request baseline…', lambda: self.baseline(profile))
             self.tool('Request speed test', lambda: self.action(profile['id'], 'speed'), profile['speed_configured'])
@@ -677,10 +733,9 @@ class Desktop:
 
     def incidents(self, _connections, _profile, data):
         records = data['incidents']['incidents']
-        selected = self.table(('ID', 'Target', 'State', 'Start (UTC)', 'End (UTC)', 'Coverage'),
-                              [(item['id'], item['target'], item['status'], item['started_at'], item['ended_at'],
-                                item.get('coverage')) for item in records],
-                              open_row=lambda index: self.export_incident(records[index]))
+        selected = self.event_table(('ID', 'Target', 'State', 'Start (UTC)', 'End (UTC)', 'Coverage'), records,
+                                    lambda item: (item['id'], item['target'], item['status'], item['started_at'],
+                                                  item['ended_at'], item.get('coverage')), title='Incident data')
         self.tool('Save report…', lambda: self.export_incident(records[selected()]) if selected() is not None else None,
                   bool(records))
 
@@ -699,9 +754,9 @@ class Desktop:
             self.submit(write, lambda _result: self.status.set(f'Saved {Path(path).name}'))
 
     def gaps(self, _connections, _profile, data):
-        self.table(('Last observation (UTC)', 'Next observation (UTC)', 'Seconds', 'Reason'),
-                   [(gap['last_sample_at'], gap['next_sample_at'], gap['between_samples_s'], gap.get('reason'))
-                    for gap in data['gaps']['gaps']])
+        self.event_table(('Last observation (UTC)', 'Next observation (UTC)', 'Seconds', 'Reason'), data['gaps']['gaps'],
+                         lambda gap: (gap['last_sample_at'], gap['next_sample_at'], gap['between_samples_s'], gap.get('reason')),
+                         title='Collection gap data')
 
     def services(self, _connections, _profile, _data):
         profiles = self.workspace['profiles']

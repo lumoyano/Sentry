@@ -53,6 +53,8 @@ After saving a target or sampling change, click **Restart changed collectors** t
 
 Open **Operations → Diagnostics and baselines → Regular checks** to see recent checks for the selected profile, including link, host, and application results. Each row shows when the check ran, its outcome, latency, HTTP status when available, and any failure or skip reason. Use **F5** to fetch the latest results. Targets on separate schedules appear in the rounds when their checks are due.
 
+Double-click a connection, path, regular check, diagnostic run, baseline, speed test, incident, or collection gap to open its recorded data. You can also select a row and press **Enter**. A regular check includes its full collection round, and an incident includes its saved evidence. Use **Copy JSON** to copy the data, or **Save report…** in the incident list to export a closed incident's Markdown report.
+
 ## 3. Publish dashboard data
 
 1. Open **Configuration → Dashboard data → Properties…** and check **Enable dashboard listener**.
