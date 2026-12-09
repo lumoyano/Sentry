@@ -16,14 +16,41 @@ def route_key(reading):
     return (route.get('destination_ipv4'), route.get('next_hop'))
 
 
-def daily_window(settings, now):
+def daily_window(settings, now, *, include_open=False):
     local = datetime.fromtimestamp(now)
     start = local.replace(hour=settings['baseline_hour'], minute=0, second=0, microsecond=0)
     end = start + timedelta(minutes=settings['baseline_window_min'])
-    if now < end.timestamp():
+    if now < (start if include_open else end).timestamp():
         return None
     return {'slot': f'window:{start.date().isoformat()}', 'kind': 'daily',
             'start': start.timestamp(), 'end': end.timestamp(), 'speed': settings['baseline_speed']}
+
+
+def wan_thresholds(db, settings, paths):
+    """Pick the most recent usable overnight reference for each observed WAN path."""
+    thresholds = {}
+    rows = db.execute(
+        "SELECT id,payload FROM diagnostics WHERE kind='baseline' AND completed_at IS NOT NULL "
+        "AND json_extract(payload,'$.valid_baseline')=1 AND json_extract(payload,'$.kind')='daily' "
+        "AND json_extract(payload,'$.configuration_id')=? ORDER BY completed_at DESC,id DESC",
+        (settings['configuration_id'],))
+    for row in rows:
+        summary = json.loads(row['payload'])['summary']
+        for name, route in paths.items():
+            if name in thresholds:
+                continue
+            entry = summary.get(name, {})
+            for path in entry.get('paths', []):
+                stats = path['stats_ms']
+                minimum = math.ceil(entry['expected'] * max(.8, settings['baseline_min_coverage']))
+                if (path['state'] == 'usable' and route == route_key(path) and stats['count'] >= minimum
+                        and stats['p95'] is not None):
+                    p95 = stats['p95']
+                    thresholds[name] = {'baseline_id': row['id'], 'threshold_ms': round(max(2 * p95, p95 + 50), 3)}
+                    break
+        if len(thresholds) == len(paths):
+            break
+    return thresholds
 
 
 def request_path(settings):

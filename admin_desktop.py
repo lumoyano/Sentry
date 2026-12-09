@@ -25,8 +25,8 @@ PAGES = {
 }
 
 COLLECTION = (
-    ('Collector interval (s)', 'interval_s', 5), ('Probe timeout (s)', 'probe_timeout_s', 1.0),
-    ('Latency trigger (ms)', 'latency_threshold_ms', 250.0), ('Retention (days)', 'raw_retention_days', 7),
+    ('Collector interval (s)', 'interval_s', 30), ('Probe timeout (s)', 'probe_timeout_s', 1.0),
+    ('Retention (days, 0 keeps history)', 'raw_retention_days', 0),
     ('Failures to open an incident', 'failure_confirmations', 2), ('Passes to close an incident', 'recovery_confirmations', 2),
     ('Hourly check interval (s)', 'hourly_interval_s', 3600), ('Baseline start hour', 'baseline_hour', 3),
     ('Baseline window (minutes)', 'baseline_window_min', 30), ('Baseline minimum coverage', 'baseline_min_coverage', .8),

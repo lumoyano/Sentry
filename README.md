@@ -14,11 +14,11 @@ For on-demand checks of a jack, route, or application from a chosen interface, s
 
 | When | What Sentry does |
 | --- | --- |
-| Every 5 seconds | Check Ethernet carrier, when configured, then reach the configured gateway, uplink, and services. Record result, latency, and any failed or skipped checks. A successful check above the configured latency threshold can trigger a speed measurement. |
-| Once per hour | Summarize three consecutive regular rounds. An endpoint with an opt-in `hourly_url` gets one bounded functional HTTP request. An hourly speed measurement is opt-in separately. |
-| Once a day | Summarize regular observations from 03:00–03:30 in the Pi’s local time by target and path. Keep missing, partial, and degraded windows visible. A speed transfer is opt-in and shares the existing speed budget. |
+| Every 30 seconds by default | Check the interface and configured gateway, uplink, hosts, and services. Record latency, results, and any failures or skips. |
+| Once per hour | Summarize three consecutive regular rounds and run configured `hourly_url` checks. Each hourly HTTP check can open and recover its own incident. Hourly speed testing is opt-in. |
+| Once a day | Around 03:00 local time, run a separate snapshot of configured checks, including hourly URLs and a speed test if enabled. Summarize the routine 03:00–03:30 observations by target and route for the baseline reference. |
 
-Sentry only contacts configured targets. The default latency trigger is 250 ms. Speed measurements are opt-in. Each reads up to 2 MiB by default from the configured HTTP peer, with an eight-second deadline. Triggered, hourly, and baseline speed tests share a five-minute default cooldown and a maximum of 12 attempts in any 24 hours, including interrupted attempts. At default settings that allows up to 24 MiB of measured payload per day, plus protocol overhead. `/v1/status` shows the budget when a speed peer is enabled. A pending or open speed incident gets follow-up measurements when the budget allows, even if endpoint latency returns to normal. Raw rounds and non-baseline diagnostics are retained for about seven days by default. Baselines and incident reports are retained.
+Sentry only contacts configured targets. A speed test can trigger after three consecutive uplink ping replies exceed the greater of twice the overnight p95 latency or p95 plus 50 ms on the same path. Until a usable reference exists, request a speed test manually or use the scheduled tests. Speed tests use the configured HTTP peer and share a five-minute default cooldown and 12-attempt rolling daily budget, including interrupted attempts. A pending or open speed incident can get follow-up measurements through that budget. Raw readings and diagnostics are kept by default. Set `raw_retention_days` to opt into pruning, or set it to `0` to disable an existing limit. Baselines and incident reports are retained.
 
 The default is two consecutive failed checks to open an incident and two passes to close it. Low speed requires two separate below-threshold measurements. Failed, skipped, and unavailable checks have distinct states. Reports use the first observation in each confirmed transition and capture the other targets alongside the confirming evidence, even after raw history expires. The reported window can include gaps. Coverage is marked incomplete when an open incident crosses a collector restart or missed observations. Speed incidents use periodic measurements and display the time of the accompanying endpoint checks. Earlier stored reports remain available in their original format.
 
@@ -47,7 +47,7 @@ The collector is the only writer. Keep `config.toml` and `.state/` private and u
 | `/v1/samples` | Recent timestamped rounds with per-target state, latency, reason, slow endpoints, and missed-round count. |
 | `/v1/summary` | The last five minutes per target, including passes, attempts, failures, skips, unavailable results, median and 95th-percentile latency, and recorded missed rounds. Latency statistics use successful measurements. |
 | `/v1/diagnostics` | Triggered, hourly, and baseline test results. Hourly records include `program_checks` for endpoints with functional checks. A record without a completion timestamp was started but has not produced a result. |
-| `/v1/baselines` | Daily and manual baseline windows, coverage, pass/fail counts, and latency percentiles. |
+| `/v1/baselines` | Daily snapshots and reference windows, manual baselines, coverage, and latency percentiles. |
 | `/v1/baseline-comparison` | Recent five-minute median latency against the latest usable baseline per target and path, including its measured 95th percentile. |
 | `/v1/gaps` | Observed intervals between saved samples where collection was interrupted. |
 | `/v1/incidents` | Open and closed incidents with IDs, start and end, evidence, and coverage. |

@@ -138,7 +138,7 @@ def _http(url, address, interface, timeout, expected_body=None, expected_status=
                     return result('pass', latency_ms=latency, bytes=received, complete=True, elapsed_s=round(elapsed, 3),
                                   mbps=round(received * 8 / elapsed / 1_000_000, 2))
                 if expected_body is not None and response.read(257).strip() != expected_body.encode():
-                    return result('fail', 'unexpected_body', latency)
+                    return result('fail', 'unexpected_body', latency, http_status=response.status)
                 if time.monotonic() - started >= timeout:
                     return result('fail', 'timeout')
                 return result('pass', latency_ms=latency, http_status=response.status)

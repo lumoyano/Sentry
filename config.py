@@ -112,15 +112,18 @@ def load(path, overrides=None):
         endpoints = [*endpoints, *inventory['endpoints']]
     if len(endpoints) > 64 or not endpoints and raw.get('endpoints') != []:
         raise ValueError('Configure 1–64 endpoints or set endpoints = [] for an empty profile')
-    interval = _number(raw, 'interval_s', 5, 1, 60, (int,))
     interval_overrides = raw.get('endpoint_intervals', {})
     if not isinstance(interval_overrides, dict):
         raise ValueError('endpoint_intervals must map endpoint names to intervals in seconds')
+    # Old profiles without a base interval may have explicit five-second multiples.
+    cadences = [*interval_overrides.values(), *(item.get('interval_s') for item in endpoints if isinstance(item, dict))]
+    base_interval = 5 if any(type(value) is int and value % 30 for value in cadences) else 30
+    interval = _number(raw, 'interval_s', base_interval, 1, 60, (int,))
     seen = {'ethernet', 'wifi', 'speed_peer'}
     for endpoint in endpoints:
         if not isinstance(endpoint, dict) or set(endpoint) - {
             'name', 'role', 'url', 'ping', 'expected_body', 'expected_status', 'interval_s',
-            'hourly_url', 'hourly_expected_body', 'incident_on_failure', 'label',
+            'hourly_url', 'hourly_expected_body', 'hourly_expected_status', 'incident_on_failure', 'label',
         }:
             raise ValueError('Invalid endpoint settings')
         name = endpoint.get('name', '')
@@ -152,11 +155,12 @@ def load(path, overrides=None):
             _number(endpoint, 'expected_status', 200, 200, 599, (int,))
         if 'hourly_url' in endpoint:
             _validate_url(endpoint['hourly_url'], dns_server)
+            _number(endpoint, 'hourly_expected_status', 200, 200, 599, (int,))
             primary_ip = endpoint['ping'] if 'ping' in endpoint else urlsplit(endpoint['url']).hostname
             if urlsplit(endpoint['hourly_url']).hostname.rstrip('.').lower() != primary_ip.rstrip('.').lower():
                 raise ValueError(f'{name}: hourly_url must use the same IPv4 address or DNS name as the regular check')
-        elif 'hourly_expected_body' in endpoint:
-            raise ValueError(f'{name}: hourly_expected_body requires hourly_url')
+        elif {'hourly_expected_body', 'hourly_expected_status'} & endpoint.keys():
+            raise ValueError(f'{name}: hourly HTTP expectations require hourly_url')
         for key in ('expected_body', 'hourly_expected_body'):
             body = endpoint.get(key, '')
             if not isinstance(body, str) or len(body.encode()) > 256:
@@ -217,7 +221,7 @@ def load(path, overrides=None):
         'latency_threshold_ms': _number(raw, 'latency_threshold_ms', 250, 1, 60000, (int, float)),
         'failure_confirmations': _number(raw, 'failure_confirmations', 2, 1, 10, (int,)),
         'recovery_confirmations': _number(raw, 'recovery_confirmations', 2, 1, 10, (int,)),
-        'raw_retention_days': _number(raw, 'raw_retention_days', 7, 1, 30, (int,)),
+        'raw_retention_days': _number(raw, 'raw_retention_days', 0, 0, 30, (int,)),
         'hourly_interval_s': _number(raw, 'hourly_interval_s', 3600, 60, 86400, (int,)),
         'hourly_speed': raw.get('hourly_speed', False), 'speed': speed,
         'baseline_hour': _number(raw, 'baseline_hour', 3, 0, 23, (int,)),

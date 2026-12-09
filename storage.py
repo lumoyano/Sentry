@@ -54,7 +54,7 @@ def connect(path, read_only=False):
     return db
 
 
-def initialize(path, exempt_targets=(), interval=5, active_targets=None):
+def initialize(path, exempt_targets=(), interval=5, active_targets=None, *, hourly_targets=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as db, db:
         db.executescript(SCHEMA)
@@ -65,15 +65,17 @@ def initialize(path, exempt_targets=(), interval=5, active_targets=None):
             db.execute('PRAGMA user_version=1')
         db.execute('DELETE FROM tracking')
         db.execute('DELETE FROM latest_checks')
-        db.execute("UPDATE diagnostics SET kind='baseline_interrupted', slot=slot || ':' || id "
-                   "WHERE kind='baseline' AND completed_at IS NULL")
+        db.execute("UPDATE diagnostics SET kind=kind || '_interrupted', slot=slot || ':' || id "
+                   "WHERE kind IN ('baseline','baseline_snapshot') AND completed_at IS NULL")
         db.execute("UPDATE incidents SET coverage = 'incomplete' WHERE ended_at IS NULL")
-        if exempt_targets or active_targets is not None:
-            active = db.execute("SELECT * FROM incidents WHERE kind='unreachable' AND ended_at IS NULL").fetchall()
+        if exempt_targets or active_targets is not None or hourly_targets is not None:
+            active = db.execute("SELECT * FROM incidents WHERE kind IN ('unreachable','hourly_http') "
+                                "AND ended_at IS NULL").fetchall()
             for row in active:
+                configured = hourly_targets if row['kind'] == 'hourly_http' else active_targets
                 if row['target'] in exempt_targets:
                     reason = 'incident_policy_disabled'
-                elif active_targets is not None and row['target'] not in active_targets:
+                elif configured is not None and row['target'] not in configured:
                     reason = 'target_removed'
                 else:
                     continue
@@ -215,7 +217,7 @@ def track(db, kind, target, at, reading, count_to_open, count_to_close, context=
         _close(db, opened['id'], max(opened['started_at'], first_at), confirmed)
     else:
         db.execute('INSERT INTO incidents(kind,target,started_at,opening,coverage) VALUES (?,?,?,?,?)',
-                   (kind, target, first_at, confirmed, 'periodic' if kind == 'slow_speed' else 'sampled'))
+                   (kind, target, first_at, confirmed, 'sampled' if kind == 'unreachable' else 'periodic'))
 
 
 def note_gap(db):
@@ -276,7 +278,7 @@ def has_diagnostic(db, kind, slot):
 
 def abort_diagnostics(db):
     db.execute("UPDATE diagnostics SET kind=kind || '_aborted', slot=slot || ':' || id "
-               "WHERE completed_at IS NULL AND kind NOT GLOB '*_aborted' AND kind!='baseline_interrupted'")
+               "WHERE completed_at IS NULL AND kind NOT GLOB '*_aborted' AND kind NOT GLOB '*_interrupted'")
 
 
 def last_speed(db):
@@ -287,18 +289,32 @@ def speed_attempts_since(db, since):
     return db.execute('SELECT count(*) FROM diagnostics WHERE run_speed=1 AND started_at>?', (since,)).fetchone()[0]
 
 
-def finish_diagnostic(db, diagnostic_id, at, payload, speed_confirmations):
+def finish_diagnostic(db, diagnostic_id, at, payload, speed_confirmations, *, hourly_policy=None):
     db.execute('UPDATE diagnostics SET completed_at=?, payload=? WHERE id=?',
                (at, json.dumps(payload), diagnostic_id))
-    if payload['speed'] is not None:
+    if payload['speed'] is not None and payload.get('kind') != 'daily':
         track(db, 'slow_speed', 'speed_peer', at, payload['speed'], speed_confirmations, speed_confirmations,
               payload.get('speed_context'))
+    if hourly_policy and (checks := payload.get('program_checks')):
+        current = db.execute('SELECT kind,slot,started_at FROM diagnostics WHERE id=?', (diagnostic_id,)).fetchone()
+        if current['kind'] != 'hourly':
+            return
+        previous = db.execute("SELECT slot FROM diagnostics WHERE kind='hourly' AND completed_at IS NOT NULL "
+                              "AND id<? ORDER BY id DESC LIMIT 1", (diagnostic_id,)).fetchone()
+        if previous is None or int(current['slot']) != int(previous['slot']) + 1:
+            db.execute("DELETE FROM tracking WHERE kind='hourly_http'")
+            db.execute("UPDATE incidents SET coverage='incomplete' WHERE kind='hourly_http' AND ended_at IS NULL")
+        for name, reading in checks.items():
+            if reading.get('incident_on_failure', True):
+                observed = current['started_at']
+                track(db, 'hourly_http', name, observed, reading, *hourly_policy,
+                      context={'checks': checks, 'observed_at': utc(observed)})
 
 
 def prune(db, cutoff):
     db.execute('DELETE FROM samples WHERE id IN '
                '(SELECT id FROM samples WHERE observed_at<? ORDER BY observed_at LIMIT 500)', (cutoff,))
-    db.execute("DELETE FROM diagnostics WHERE id IN (SELECT id FROM diagnostics WHERE kind!='baseline' "
+    db.execute("DELETE FROM diagnostics WHERE id IN (SELECT id FROM diagnostics WHERE kind NOT IN ('baseline','baseline_snapshot') "
                'AND started_at<? ORDER BY started_at LIMIT 500)', (cutoff,))
 
 

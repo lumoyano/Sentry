@@ -96,13 +96,14 @@ def round_checks(settings, workers, endpoints=None, resolver=None, network_ready
 def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, speed_context=None, resolver=None, routes=None):
     readings = [sample[1] for sample in samples]
     program_checks = {}
-    if kind == 'hourly':
+    if kind in ('hourly', 'baseline_snapshot'):
         programs = []
         for endpoint in settings['endpoints']:
             if 'hourly_url' in endpoint:
-                program = {'name': endpoint['name'], 'url': endpoint['hourly_url']}
-                if 'label' in endpoint:
-                    program['label'] = endpoint['label']
+                program = {'name': endpoint['name'], 'url': endpoint['hourly_url'],
+                           'expected_status': endpoint.get('hourly_expected_status', 200),
+                           'label': endpoint.get('label', endpoint['name']),
+                           'incident_on_failure': endpoint.get('incident_on_failure', True)}
                 if 'hourly_expected_body' in endpoint:
                     program['expected_body'] = endpoint['hourly_expected_body']
                 programs.append(program)
@@ -110,8 +111,8 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
             program_checks = round_checks(settings, None, programs, resolver, routes=routes)
             program_checks.pop(telemetry.link_key(settings), None)
             for program in programs:
-                if 'label' in program:
-                    program_checks[program['name']]['label'] = program['label']
+                program_checks[program['name']].update(label=program['label'],
+                                                      incident_on_failure=program['incident_on_failure'])
     speed = None
     if speed_blocker is None:
         interface = settings['interface']
@@ -191,23 +192,69 @@ def diagnostic_candidates(settings, now, first_round_at, speed_blocker, speed_re
 
 
 def run_baseline(settings, window, reason, context, resolver, routes):
+    if window['kind'] == 'daily_snapshot':
+        started = time.time()
+        checks = round_checks(settings, None, resolver=resolver, routes=routes)
+        observed_at = storage.utc(started)
+        evidence = {**context, 'observed_at': observed_at, 'checks': checks} if context is not None else None
+        completed, snapshot = run_diagnostic(settings, 'baseline_snapshot', (), reason, [], evidence, resolver, routes)
+        snapshot.update(observed_at=observed_at, checks=checks)
+        return completed, snapshot
     with closing(storage.connect(settings['database'], read_only=True)) as reader:
         report = baselines.evaluate(reader, settings, window)
-    _, diagnostics = run_diagnostic(settings, 'baseline_speed', (), reason, [], context, resolver, routes)
+        if window['kind'] == 'daily':
+            row = reader.execute("SELECT payload FROM diagnostics WHERE kind='baseline_snapshot' AND slot=?",
+                                 (window['slot'],)).fetchone()
+    if window['kind'] == 'daily':
+        diagnostics = json.loads(row['payload']) if row and row['payload'] else {
+            'speed': None, 'speed_context': None, 'speed_skip_reason': 'baseline_snapshot_missed'}
+        report['snapshot'] = ({key: diagnostics[key] for key in ('observed_at', 'checks', 'program_checks')}
+                              if 'observed_at' in diagnostics else {'state': 'missed'})
+    else:
+        _, diagnostics = run_diagnostic(settings, 'baseline_speed', (), reason, [], context, resolver, routes)
     report.update({key: diagnostics[key] for key in ('speed', 'speed_context', 'speed_skip_reason')})
     return time.time(), report
 
 
 def baseline_work(db, settings, now):
+    daily = baselines.daily_window(settings, now, include_open=True)
+    if daily and now < daily['end'] and not storage.has_diagnostic(db, 'baseline_snapshot', daily['slot']):
+        return {**daily, 'kind': 'daily_snapshot'}
     manual = baselines.queued(settings)
     if manual and manual['end'] <= now:
         if not storage.has_diagnostic(db, 'baseline', manual['slot']):
             return manual
         baselines.request_path(settings).unlink(missing_ok=True)
-    daily = baselines.daily_window(settings, now)
-    if daily and not storage.has_diagnostic(db, 'baseline', daily['slot']):
+    if daily and now >= daily['end'] and not storage.has_diagnostic(db, 'baseline', daily['slot']):
         return daily
     return None
+
+
+def wan_latency_evidence(db, settings, wan_targets, checks, streaks, observed):
+    paths = {}
+    for name in wan_targets & checks.keys():
+        reading = checks[name]
+        route = baselines.route_key(reading)
+        if reading['result'] == 'pass' and reading['latency_ms'] is not None and route[0]:
+            paths[name] = route
+        else:
+            streaks.pop(name, None)
+    thresholds = baselines.wan_thresholds(db, settings, paths) if paths else {}
+    confirmed = {}
+    for name, path in paths.items():
+        threshold = thresholds.get(name)
+        latency = checks[name]['latency_ms']
+        if threshold is None or latency <= threshold['threshold_ms']:
+            streaks.pop(name, None)
+            continue
+        reference = {**threshold, 'destination_ipv4': path[0], 'next_hop': path[1]}
+        previous_reference, previous_readings = streaks.get(name, (None, ()))
+        readings = list(previous_readings[-2:]) if previous_reference == reference else []
+        readings.append({'observed_at': storage.utc(observed), 'latency_ms': latency})
+        streaks[name] = reference, readings
+        if len(readings) == 3:
+            confirmed[name] = {**reference, 'readings': readings}
+    return confirmed
 
 
 def due_endpoints(endpoints, intervals, deadlines, now):
@@ -227,8 +274,14 @@ def collect(settings):
     interval = settings['interval_s']
     endpoint_options = {target['name']: target for target in settings['endpoints']}
     exempt_targets = tuple(name for name, target in endpoint_options.items() if not target.get('incident_on_failure', True))
+    hourly_targets = {name for name, target in endpoint_options.items() if 'hourly_url' in target}
+    wan_targets = {name for name, target in endpoint_options.items() if target['role'] == 'uplink' and 'ping' in target}
+    hourly_policy = settings['failure_confirmations'], settings['recovery_confirmations']
+    automatic = settings['speed'] and settings['speed']['automatic']
+    retention_days = settings['raw_retention_days']
     with collector_lock(path):
-        storage.initialize(path, exempt_targets, interval, {*endpoint_options, telemetry.link_key(settings)})
+        storage.initialize(path, exempt_targets, interval, {*endpoint_options, telemetry.link_key(settings)},
+                           hourly_targets=hourly_targets)
         with closing(storage.connect(path)) as db, ThreadPoolExecutor(max_workers=8) as probes_pool, \
                 ThreadPoolExecutor(max_workers=1) as diagnostics_pool:
             deadline = time.monotonic()
@@ -248,7 +301,7 @@ def collect(settings):
             deadlines = {}
             intervals = {item['name']: item.get('interval_s', interval) for item in settings['endpoints']}
             intervals[key] = interval
-            trigger_endpoints = {}
+            wan_streaks = {}
             last_speed = storage.last_speed(db)
             last_prune = float('-inf')
             print(f'Collecting into {path} every {interval} s', flush=True)
@@ -293,16 +346,14 @@ def collect(settings):
                 connection_state = connection.capture(monotonic, storage.utc(observed),
                                                       checks.get(key, {}).get('result'), reset=bool(missed) or changed_network)
                 connection_state['capture_state'] = 'active' if network_ready else 'standby'
-                if missed or not network_ready:
+                if missed or changed_network or not network_ready:
                     recent_samples.clear()
+                    wan_streaks.clear()
                 if network_ready:
                     recent_samples.append((observed, checks))
-                slow = [name for name, check in checks.items() if check['result'] == 'pass'
-                        and check['latency_ms'] is not None and check['latency_ms'] > settings['latency_threshold_ms']]
-                if settings['speed'] and settings['speed']['automatic']:
-                    trigger_endpoints = {name: at for name, at in trigger_endpoints.items() if monotonic - at <= 300}
-                    trigger_endpoints.update((name, monotonic) for name in slow)
-                sample = {'checks': checks, 'missed_rounds': missed, 'slow_endpoints': slow,
+                latency_evidence = wan_latency_evidence(db, settings, wan_targets, checks, wan_streaks, observed)
+                sample = {'checks': checks, 'missed_rounds': missed, 'slow_endpoints': sorted(latency_evidence),
+                          'wan_latency': latency_evidence,
                           'connection': connection_state,
                           'configuration_id': settings['configuration_id']}
                 with db:
@@ -311,10 +362,11 @@ def collect(settings):
                     if pending and pending[1].done():
                         completed_at, payload = pending[1].result()
                         storage.finish_diagnostic(db, pending[0], completed_at, payload,
-                                                  (settings['speed'] or {}).get('confirmations', 2))
+                                                  (settings['speed'] or {}).get('confirmations', 2),
+                                                  hourly_policy=hourly_policy)
                         pending = None
-                    if monotonic - last_prune >= 60:
-                        storage.prune(db, observed - settings['raw_retention_days'] * 86400)
+                    if retention_days and monotonic - last_prune >= 60:
+                        storage.prune(db, observed - retention_days * 86400)
                         last_prune = monotonic
                 starting = False
                 recorded_at = observed
@@ -322,12 +374,14 @@ def collect(settings):
                     now = time.time()
                     window = baseline_work(db, settings, now)
                     if window:
-                        wants_speed = window['speed'] and (window['kind'] == 'manual' or
-                                                            now - window['end'] <= interval * 3)
+                        snapshot = window['kind'] == 'daily_snapshot'
+                        wants_speed = window['speed'] and window['kind'] != 'daily'
                         reason = ('outside_configured_subnet' if not network_ready else
-                                  speed_block_reason(settings, db, now, last_speed)) if wants_speed else 'passive_baseline'
+                                  speed_block_reason(settings, db, now, last_speed)) if wants_speed else (
+                                      'baseline_speed_disabled' if snapshot else 'passive_baseline')
                         with db:
-                            identifier = storage.begin_diagnostic(db, 'baseline', window['slot'], now, reason is None)
+                            identifier = storage.begin_diagnostic(
+                                db, 'baseline_snapshot' if snapshot else 'baseline', window['slot'], now, reason is None)
                         if identifier is not None:
                             context = {'observed_at': storage.utc(observed), 'checks': checks,
                                        'connection': connection_state} if reason is None else None
@@ -340,8 +394,7 @@ def collect(settings):
                     blocked = speed_block_reason(settings, db, now, last_speed)
                     queued = queued_speed(settings, now, remove_expired=True) if settings['speed'] else None
                     queued_slot = queued['slot'] if queued else None
-                    automatic = settings['speed'] and settings['speed']['automatic']
-                    requested = automatic and blocked is None and (trigger_endpoints or storage.monitoring_speed(db))
+                    requested = automatic and blocked is None and (latency_evidence or storage.monitoring_speed(db))
                     first_round_at = recent_samples[0][0] if len(recent_samples) == 3 else None
                     for kind, slot, reason in diagnostic_candidates(settings, now, first_round_at, blocked, requested, queued_slot):
                         if storage.has_diagnostic(db, kind, slot):
@@ -355,17 +408,20 @@ def collect(settings):
                         if identifier is not None:
                             if kind == 'manual':
                                 speed_request_path(settings).unlink(missing_ok=True)
-                            triggers = sorted(trigger_endpoints) if run_speed else []
+                            triggers = sorted(latency_evidence) if kind == 'triggered' else []
                             samples = tuple(recent_samples) if kind == 'hourly' else ()
                             context = {'observed_at': storage.utc(observed), 'checks': checks,
                                        'connection': connection_state} if run_speed else None
+                            if triggers:
+                                context['wan_latency'] = latency_evidence
                             pending = identifier, diagnostics_pool.submit(
                                 run_diagnostic, settings, kind, samples, reason, triggers, context, resolver,
                                 routes,
                             )
                             if run_speed:
                                 last_speed = at
-                                trigger_endpoints.clear()
+                                if triggers:
+                                    wan_streaks.clear()
                             break
                 missed = 0
                 finished = time.monotonic()

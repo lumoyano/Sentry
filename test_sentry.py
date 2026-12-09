@@ -439,6 +439,89 @@ class ScheduleTest(unittest.TestCase):
         later = list(monitor.diagnostic_candidates(settings, at + 3600, at + 3590, None, False))
         self.assertEqual([item[0] for item in later], ['hourly'])
 
+    def test_daily_snapshot_runs_configured_checks_and_is_included_in_the_reference(self):
+        settings = config.load(Path('config.example.toml'))
+        settings['endpoints'][1].update(hourly_url='http://192.0.2.20/check', hourly_expected_status=204)
+        at = datetime(2026, 12, 6, 3, 0, 10).timestamp()
+        with tempfile.TemporaryDirectory() as directory:
+            settings['database'] = Path(directory) / 'baseline.sqlite3'
+            storage.initialize(settings['database'])
+            with closing(storage.connect(settings['database'])) as db:
+                self.assertIsNone(monitor.baseline_work(db, settings, at - 11))
+                window = monitor.baseline_work(db, settings, at)
+                self.assertEqual(window['kind'], 'daily_snapshot')
+                with (patch('probes.carrier', return_value=probes.result('pass')),
+                      patch('probes.check', return_value=probes.result('pass')) as check):
+                    _, snapshot = monitor.run_baseline(settings, window, 'baseline_speed_disabled', None, None, None)
+                self.assertEqual(len(snapshot['checks']), 4)
+                self.assertEqual(check.call_args.args[0]['expected_status'], 204)
+                self.assertIn('service_1', snapshot['program_checks'])
+                with db:
+                    identifier = storage.begin_diagnostic(db, 'baseline_snapshot', window['slot'], at, False)
+                    storage.finish_diagnostic(db, identifier, at + 1, snapshot, 2)
+                self.assertIsNone(monitor.baseline_work(db, settings, at + 30))
+                daily = monitor.baseline_work(db, settings, window['end'])
+                _, reference = monitor.run_baseline(settings, daily, 'passive_baseline', None, None, None)
+                self.assertEqual(reference['snapshot']['checks'], snapshot['checks'])
+                self.assertEqual(reference['snapshot']['program_checks'], snapshot['program_checks'])
+
+    def test_wan_trigger_needs_a_healthy_reference_and_three_slow_replies_on_one_path(self):
+        settings = {'configuration_id': 'wired', 'baseline_min_coverage': .8}
+        targets, streaks = {'wan'}, {}
+        route = {'destination_ipv4': '198.51.100.20', 'next_hop': '192.0.2.1'}
+        with closing(storage.connect(Path(':memory:'))) as db:
+            db.executescript(storage.SCHEMA)
+
+            def baseline(slot, count):
+                identifier = storage.begin_diagnostic(db, 'baseline', slot, int(slot), False)
+                report = {'speed': None, 'kind': 'daily', 'valid_baseline': True, 'configuration_id': 'wired',
+                          'summary': {'wan': {'expected': 60, 'paths': [
+                              {'route': route, 'state': 'usable', 'stats_ms': {'p95': 25, 'count': count}}]}}}
+                storage.finish_diagnostic(db, identifier, int(slot), report, 2)
+                return identifier
+
+            def observe(at, latency, path=route, state='pass'):
+                checks = {'wan': probes.result(state, latency_ms=latency, route=path)}
+                return monitor.wan_latency_evidence(db, settings, targets, checks, streaks, at)
+
+            baseline('100', 47)
+            self.assertFalse(observe(130, 95))
+            reference = baseline('200', 48)
+            self.assertFalse(observe(230, 95))
+            self.assertFalse(observe(260, 95))
+            self.assertFalse(observe(290, 95, {**route, 'next_hop': '192.0.2.2'}))
+            self.assertFalse(observe(320, 95))
+            self.assertFalse(observe(350, None, state='fail'))
+            self.assertFalse(observe(380, 95))
+            self.assertFalse(observe(410, 75))
+            self.assertFalse(observe(440, 95))
+            self.assertFalse(observe(470, 96))
+            evidence = observe(500, 97)['wan']
+            self.assertEqual(evidence['baseline_id'], reference)
+            self.assertEqual(evidence['threshold_ms'], 75)
+            self.assertEqual([row['latency_ms'] for row in evidence['readings']], [95, 96, 97])
+
+    def test_hourly_http_incident_tracks_separately_and_breaks_confirmation_across_a_gap(self):
+        with closing(storage.connect(Path(':memory:'))) as db:
+            db.executescript(storage.SCHEMA)
+
+            def hourly(slot, state):
+                identifier = storage.begin_diagnostic(db, 'hourly', str(slot), slot * 3600, False)
+                storage.finish_diagnostic(db, identifier, slot * 3600 + 1, {
+                    'speed': None, 'program_checks': {'app': probes.result(state, http_status=503 if state == 'fail' else 204)}
+                }, 2, hourly_policy=(2, 2))
+
+            hourly(1, 'fail')
+            hourly(3, 'fail')
+            self.assertEqual(storage.incidents(db, 10), [])
+            hourly(4, 'fail')
+            opened = storage.incidents(db, 1)[0]
+            self.assertEqual((opened['kind'], opened['target'], opened['status']), ('hourly_http', 'app', 'open'))
+            hourly(5, 'pass')
+            hourly(6, 'pass')
+            closed = storage.incidents(db, 1)[0]
+            self.assertEqual((closed['id'], closed['status']), (opened['id'], 'closed'))
+
     def test_down_carrier_skips_bound_network_checks(self):
         settings = config.load(Path('config.example.toml'))
         with ThreadPoolExecutor() as workers, patch('probes.check') as probe, \
@@ -548,7 +631,7 @@ class LiveLoopbackTest(unittest.TestCase):
             path = Path(directory) / 'test.toml'
             base = f'http://127.0.0.1:{demo.server_port}'
             path.write_text(f'interval_s = 1\nprobe_timeout_s = 0.5\nbaseline_hour = {(datetime.now().hour + 1) % 24}\n'
-                            f'latency_threshold_ms = 5\n[[endpoints]]\nname="web"\nrole="service"\n'
+                            f'[[endpoints]]\nname="web"\nrole="service"\n'
                             f'url="{base}/health.txt"\nexpected_body="ok"\n'
                             f'hourly_url="{base}/functional"\n'
                             f'[[endpoints]]\nname="control"\nrole="gateway"\nurl="{base}/control"\n'
@@ -601,11 +684,12 @@ class LiveLoopbackTest(unittest.TestCase):
                     self.assertEqual(overview['system']['status'], 'normal')
                     self.assertEqual(overview['eth0']['connection']['interface'], 'eth0')
                     self.assertIn('wired_app', json.loads(fetch('status?profile=eth0'))['monitored_services'])
-                    diagnostics = wait_for('diagnostics', lambda data: any(item['kind'] == 'triggered' and item['measurements']
+                    monitor.queue_speed(settings)
+                    diagnostics = wait_for('diagnostics', lambda data: any(item['kind'] == 'manual' and item['measurements']
                                                                           for item in data['diagnostics']))
-                    triggered = next(item['measurements'] for item in diagnostics['diagnostics'] if item['kind'] == 'triggered')
-                    self.assertIn('web', triggered['trigger_endpoints'])
-                    speed = triggered['speed']
+                    self.assertFalse(any(item['kind'] == 'triggered' for item in diagnostics['diagnostics']))
+                    speed = next(item['measurements']['speed'] for item in diagnostics['diagnostics']
+                                 if item['kind'] == 'manual')
                     self.assertEqual((speed['result'], speed['bytes']), ('pass', 65536))
                     Demo.code = 503
                     wait_for('incidents', lambda data: data['incidents'] and data['incidents'][0]['status'] == 'open')

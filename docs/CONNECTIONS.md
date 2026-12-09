@@ -17,7 +17,7 @@ database = ".state/wifi.sqlite3"
 connection_name = "Home Wi-Fi"
 interface = "wlan0"
 dns_server = "192.0.2.1"
-interval_s = 5
+interval_s = 30
 # Enable only if you want the actual Wi-Fi network name saved in local history.
 # record_ssid = true
 
@@ -25,7 +25,7 @@ interval_s = 5
 name = "wifi_gateway"
 role = "gateway"
 ping = "192.0.2.1"
-interval_s = 15
+interval_s = 30
 
 [[endpoints]]
 name = "vm_host"
@@ -50,6 +50,8 @@ max_tests_per_day = 4
 ```
 
 Use a target interval that is a multiple of the collector interval. An omitted interval uses the collector cadence. Each host or application has separate freshness and incident confirmation. The HTTP check uses GET, can validate a short body, follows no redirects, and verifies HTTPS certificates. Use `hourly_url` if a fast readiness entry also needs a same-host functional check. For independent cadence, give the application its own entry.
+
+Existing profiles keep their explicit intervals. To move a deployed profile to 30 seconds, set `interval_s = 30` and update any shorter or incompatible target intervals. Use `hourly_expected_status` for a functional check that expects a status other than 200. Hourly HTTP failures and recoveries have their own incident history, independent of the regular host or service check.
 
 `incident_on_failure` defaults to `true`. Set it to `false` for devices that can sleep or disconnect normally. Sentry still records their failures in status and history. Changing an open target to status-only closes the existing incident as a policy change and leaves its recovery time unknown.
 
@@ -111,7 +113,9 @@ Incident reports show the sampled window when coverage is continuous. When a col
 
 ## Daily and manual baselines
 
-The daily baseline uses stored samples between 03:00 and 03:30 in the Pi’s local time. `baseline_window_min` controls the length. `baseline_min_coverage` sets the minimum fraction of scheduled checks that actually ran. A target or route with too few observations stays visible as insufficient. A well-observed sequence with failures is recorded as degraded. An empty window is missing. The comparison uses the latest usable reference separately for each measured route, so a failed morning leaves the previous usable reference available. Latency comparisons use the observed median and 95th percentile. They do not change the incident thresholds.
+A daily snapshot starts near 03:00 in the Pi’s local time. It runs all configured endpoint checks and hourly HTTP paths, and attempts a speed measurement if enabled and within budget. The daily reference uses regular samples from 03:00 to 03:30 by default and includes the snapshot when complete. `baseline_window_min` controls the window length and `baseline_min_coverage` controls coverage. An empty window is missing. Failed or insufficient windows leave the previous usable reference available for that path.
+
+Automatic latency-triggered speed tests use configured uplink pings. The latest usable daily path reference must include at least 80% successful latency samples (48 of 60 at the default cadence and window). Three successive replies must exceed both twice the reference’s p95 and p95 plus 50 ms. A normal reply, failure, missed round, or route change breaks the streak. Sentry records the threshold and readings. The speed measurements use the existing incident confirmation policy. The legacy `latency_threshold_ms` setting is accepted for older profiles.
 
 Queue a manual baseline from the most recent 30 minutes of already-recorded data:
 
@@ -119,7 +123,7 @@ Queue a manual baseline from the most recent 30 minutes of already-recorded data
 python3 monitor.py --config wifi.toml request-baseline --minutes 30
 ```
 
-Use `--fresh` to start a new window at request time. Use `--speed` to request one optional bounded transfer when the window closes. Daily speed testing is controlled separately by `baseline_speed` and is off by default. Late processing of a missed daily window cannot create a speed reading for the past. See `/v1/baseline-status` for requests and `/v1/baselines` for completed windows.
+Use `--fresh` to start a new window at request time. Use `--speed` to request one optional bounded transfer when the window closes. Daily speed testing is controlled separately by `baseline_speed` and is off by default. If Sentry misses the entire daily window, the report marks the snapshot as missed. See `/v1/baseline-status` for requests and `/v1/baselines` for completed windows.
 
 ## Keep Sentry running on the Pi
 

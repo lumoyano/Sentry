@@ -10,12 +10,11 @@ connection_name = "Wired demo"
 # allowed_ipv4_subnets = ["192.0.2.0/24", "198.51.100.0/24"]
 # endpoints_file = "approved-hosts.toml" # Shared [[endpoints]] entries from a local file.
 # route_anchor = "gateway" # Verify this upstream gateway before testing targets reached through a next hop.
-interval_s = 5
+interval_s = 30
 probe_timeout_s = 1
-latency_threshold_ms = 250
 failure_confirmations = 2
 recovery_confirmations = 2
-raw_retention_days = 7
+# raw_retention_days = 7 # Optional age-based pruning. Omit or use 0 to keep history.
 hourly_interval_s = 3600
 # Scheduled tests use the configured speed peer. The latency trigger is independent.
 hourly_speed = false
@@ -50,11 +49,12 @@ role = "service"
 url = "http://192.0.2.20:8081/health.txt"
 expected_body = "ok"
 # Keep this entry independent of its host ping. HTTPS and DNS names are supported.
-# interval_s = 15
+# interval_s = 60
 # expected_status = 200
 # Optional functional check on the same IPv4 address, once per hour.
 # For a complete example with the Windows simulator see docs/WIRED_HOST.md.
 # hourly_url = "http://192.0.2.20:8081/service-1/check"
+# hourly_expected_status = 200
 # hourly_expected_body = "result=42"
 
 [[endpoints]]
