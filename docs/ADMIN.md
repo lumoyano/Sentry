@@ -48,12 +48,24 @@ Click a table heading to sort and click again to reverse. Drag a heading onto an
 
 ### Setup Mode
 
-Setup Mode temporarily gives you a Wi-Fi path into Admin. Ethernet uses its Sentry profile. Wi-Fi collection pauses while it hosts the password-protected management network. Sentry retains the saved roles, settings, and history.
+Setup Mode gives you a temporary Wi-Fi path into Admin. Ethernet uses its Sentry profile and Wi-Fi collection pauses while the hotspot runs. The Pi keeps your saved roles, settings, and history. If you can still reach Admin, **Configuration → Administration → Start next boot in Setup Mode** schedules the same mode without a USB stick.
 
-- **Before moving the Pi:** Unlock Admin and go to **Configuration → Administration → Start next boot in Setup Mode**. Restart the Pi, then join the Wi-Fi network named in Admin. **Cancel scheduled Setup Mode** clears a pending request.
-- **If you cannot reach the Pi:** Power it down, insert a prepared Setup Mode USB stick, and power it back on. The stick needs the FAT32 label `SENTRYSETUP` and a file named `SENTRY-SETUP.TXT` in its top-level folder. **Prepare Setup Mode USB…** creates that file. You can also create it on another PC without Sentry. [Install the Pi USB boot helper](CONNECTIONS.md#enable-the-setup-mode-usb-trigger) before relying on the stick.
-- **Once connected:** Join the configured management SSID and use **Find my Pi**. You can also enter the Pi address shown as your PC's IPv4 gateway on that hotspot. Unlock with the usual admin token. To change what comes next, select **Edit roles for after Setup Mode…**.
-- **Return to monitoring:** Remove the USB stick, then choose **Exit Setup Mode…**. The dialog shows which roles will take effect and whether the hotspot will close. Setup Mode stays active across reboots until you exit it.
+#### Prepare a Setup Mode USB stick on Windows
+
+1. Use a USB stick formatted **FAT32**. In File Explorer, open **This PC**, right-click the USB drive, and choose **Properties** to check its file system. If the drive uses another file system, use a spare FAT32 stick or back up everything before formatting. Formatting erases the drive.
+2. Rename the drive to **`SENTRYSETUP`**. This is the **volume label**, shown beside the drive letter in File Explorer.
+3. Put a file named **`SENTRY-SETUP.TXT`** directly on the drive, for example `E:\SENTRY-SETUP.TXT`. It can be empty. In File Explorer, select **View → Show → File name extensions** so you can verify it ends in a single `.TXT`. You can use **Configuration → Administration → Prepare Setup Mode USB…** in Sentry Admin to create the file.
+4. Eject the drive safely. Keep the management Wi-Fi name and password somewhere you can find them when you are away from the usual network.
+
+The Pi needs the [USB boot helper installed once](CONNECTIONS.md#enable-the-setup-mode-usb-trigger), a Sentry release that supports Setup Mode, and a configured password-protected **Sentry Management** NetworkManager profile. The profile's SSID is the name you join in Windows.
+
+#### Use the thumbstick when you cannot reach the Pi
+
+1. Shut down the Pi. Insert the stick into the powered-off Pi, then turn it on.
+2. Join the Pi's management Wi-Fi from Windows and open **Sentry Admin → Find my Pi**. If discovery gets no reply, enter the IPv4 gateway listed for that Wi-Fi network in Windows. Sign in as usual and use **Unlock** to make changes.
+3. In **Configuration → Administration**, use **Edit roles for after Setup Mode…** to adjust the saved roles if needed. Remove the stick, then choose **Exit Setup Mode…**. The confirmation shows the roles that will take effect and whether the hotspot will close. Setup Mode persists across reboots until you exit it.
+
+During a planned maintenance window, test the stick once while another way into the Pi is available. Verify **Setup Mode active** in Admin before relying on it in the field.
 
 ## 3. Run a portable assessment
 
