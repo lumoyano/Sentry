@@ -1,11 +1,13 @@
 """Native administration for Sentry over a local SSH tunnel."""
 
 import argparse
+import ctypes
 import http.client
 import ipaddress
 import json
 import queue
 import re
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -37,6 +39,31 @@ SPEED = (
     ('Low speed (Mbps)', 'min_mbps', 10.0), ('Cooldown (s)', 'cooldown_s', 300),
     ('Maximum attempts per day', 'max_tests_per_day', 12), ('Low-speed confirmations', 'confirmations', 2),
 )
+
+
+def _pixels(widget, logical_pixels):
+    return round(logical_pixels * widget.winfo_fpixels('1i') / 96)
+
+
+def _size_window(window, preferred, minimum):
+    available = window.maxsize()
+    limit = tuple(max(1, size - _pixels(window, 12)) for size in available)
+    window.minsize(*(min(_pixels(window, size), space) for size, space in zip(minimum, limit)))
+    if preferred:
+        width, height = (min(_pixels(window, size), space) for size, space in zip(preferred, limit))
+        window.geometry(f'{width}x{height}')
+
+
+def _configure_type(root):
+    for name in ('TkDefaultFont', 'TkTextFont', 'TkFixedFont', 'TkMenuFont'):
+        font.nametofont(name, root=root).configure(size=12)
+    font.nametofont('TkHeadingFont', root=root).configure(size=12, weight='bold')
+    root.option_add('*TCombobox*Listbox.font', 'TkDefaultFont')
+    style = ttk.Style(root)
+    style.configure('.', font='TkDefaultFont')
+    row_height = font.nametofont('TkDefaultFont', root=root).metrics('linespace') + _pixels(root, 8)
+    style.configure('Treeview', rowheight=row_height)
+    style.configure('Treeview.Heading', font='TkHeadingFont')
 
 
 def _shown(value):
@@ -123,7 +150,7 @@ class Editor:
         self.window = tk.Toplevel(app.root)
         self.window.title(title)
         self.window.transient(app.root)
-        self.window.minsize(420, 160)
+        _size_window(self.window, None, (420, 160))
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(0, weight=1)
         self.body = ttk.Frame(self.window, padding=12)
@@ -134,7 +161,7 @@ class Editor:
         self.values = {}
         self.focus = None
         self.error = tk.StringVar()
-        ttk.Label(self.window, textvariable=self.error, wraplength=405).grid(sticky='ew', padx=12)
+        ttk.Label(self.window, textvariable=self.error, wraplength=_pixels(self.window, 405)).grid(sticky='ew', padx=12)
         self.window.bind('<Escape>', lambda _event: self.window.destroy())
         self.window.grab_set()
 
@@ -182,32 +209,55 @@ class Desktop:
         self.portable_before = None
         self.portable_snapshot = None
         self.portable_selected = None
+        _configure_type(root)
         root.title('Sentry Administration')
-        root.geometry('1060x660')
-        root.minsize(760, 460)
+        _size_window(root, (1060, 660), (620, 420))
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1)
 
         toolbar = ttk.Frame(root, padding=(8, 5))
         toolbar.grid(sticky='ew')
-        ttk.Label(toolbar, text='Connection profile').pack(side='left', padx=(0, 6))
-        self.selector = ttk.Combobox(toolbar, state='readonly', width=28)
+        toolbar.columnconfigure(1, weight=1)
+        profile_controls = ttk.Frame(toolbar)
+        profile_controls.grid(row=0, column=0, sticky='w')
+        toolbar_actions = ttk.Frame(toolbar)
+        toolbar_actions.grid(row=0, column=1, sticky='ew')
+        ttk.Label(profile_controls, text='Connection profile').pack(side='left', padx=(0, 6))
+        self.selector = ttk.Combobox(profile_controls, state='readonly', width=22)
         self.selector.pack(side='left')
         self.selector.bind('<<ComboboxSelected>>', self.change_profile)
-        ttk.Button(toolbar, text='Refresh', command=self.refresh).pack(side='left', padx=6)
-        ttk.Button(toolbar, text='Connect…', command=self.connect_dialog).pack(side='left', padx=(0, 6))
-        self.access = ttk.Button(toolbar, text='Unlock', command=self.unlock)
+        ttk.Button(toolbar_actions, text='Refresh', command=self.refresh).pack(side='left', padx=6)
+        ttk.Button(toolbar_actions, text='Connect…', command=self.connect_dialog).pack(side='left', padx=(0, 6))
+        self.access = ttk.Button(toolbar_actions, text='Unlock', command=self.unlock)
         self.access.pack(side='left')
-        self.apply = ttk.Button(toolbar, text='Restart changed collectors', command=self.restart_changed)
+        self.apply = ttk.Button(toolbar_actions, text='Restart changed collectors', command=self.restart_changed)
         self.apply.pack(side='left', padx=6)
         self.apply.state(['disabled'])
-        ttk.Button(toolbar, text='ⓘ Setup', command=self.show_setup).pack(side='right')
+        ttk.Button(toolbar_actions, text='ⓘ Setup', command=self.show_setup).pack(side='right')
+
+        def fit_toolbar(event):
+            needed = profile_controls.winfo_reqwidth() + toolbar_actions.winfo_reqwidth() + 16
+            if event.width < needed:
+                toolbar_actions.grid_configure(row=1, column=0, columnspan=2, pady=(4, 0))
+            else:
+                toolbar_actions.grid_configure(row=0, column=1, columnspan=1, pady=0)
+
+        toolbar.bind('<Configure>', fit_toolbar)
 
         divider = ttk.Panedwindow(root, orient='horizontal')
         divider.grid(row=1, sticky='nsew', padx=5)
-        self.tree = ttk.Treeview(divider, show='tree', selectmode='browse')
-        self.tree.column('#0', width=200, minwidth=153, stretch=True)
-        divider.add(self.tree, weight=0)
+        navigation = ttk.Frame(divider)
+        navigation.columnconfigure(0, weight=1)
+        navigation.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(navigation, show='tree', selectmode='browse')
+        nav_scroll = ttk.Scrollbar(navigation, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=nav_scroll.set)
+        nav_scroll.grid(row=0, column=1, sticky='ns')
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        metrics = font.nametofont('TkDefaultFont')
+        widest_page = max(metrics.measure(page) for pages in PAGES.values() for page in pages)
+        self.tree.column('#0', width=widest_page + _pixels(root, 46), minwidth=_pixels(root, 120), stretch=True)
+        divider.add(navigation, weight=0)
         pane = ttk.Frame(divider, padding=(9, 2, 4, 2))
         divider.add(pane, weight=1)
         pane.columnconfigure(0, weight=1)
@@ -216,6 +266,7 @@ class Desktop:
         self.title.grid(sticky='w', pady=(3, 6))
         self.actions = ttk.Frame(pane)
         self.actions.grid(row=1, sticky='ew')
+        self.actions.bind('<Configure>', self.layout_tools)
         self.content = ttk.Frame(pane)
         self.content.grid(row=2, sticky='nsew')
         self.content.columnconfigure(0, weight=1)
@@ -254,8 +305,7 @@ class Desktop:
         window = self.setup_window = tk.Toplevel(self.root)
         window.title('Sentry Setup')
         window.transient(self.root)
-        window.geometry('720x550')
-        window.minsize(480, 300)
+        _size_window(window, (720, 550), (480, 300))
         window.columnconfigure(0, weight=1)
         window.rowconfigure(0, weight=1)
 
@@ -299,7 +349,7 @@ class Desktop:
         results.configure(state='disabled')
         choices = {}
         ttk.Label(editor.body, text='On Windows, OpenSSH opens a window for host verification and passwords.',
-                  wraplength=390).grid(columnspan=2, sticky='w', pady=(8, 0))
+                  wraplength=_pixels(editor.window, 390)).grid(columnspan=2, sticky='w', pady=(8, 0))
 
         def choose(_event):
             device = choices.get(results.get())
@@ -443,6 +493,7 @@ class Desktop:
         self.title.configure(text=page)
         for item in (*self.content.winfo_children(), *self.actions.winfo_children()):
             item.destroy()
+        self.layout_tools()
         self.access.configure(text='Lock' if self.token else 'Unlock')
         connection = f'{self.tunnel.host} via SSH' if self.tunnel else f'127.0.0.1:{self.port}'
         self.access_text.set(connection + '  |  ' + ('Unlocked' if self.token else 'Read-only'))
@@ -491,9 +542,23 @@ class Desktop:
 
     def tool(self, text, command, enabled=True):
         button = ttk.Button(self.actions, text=text, command=command)
-        button.pack(side='left', padx=(0, 5), pady=(0, 6))
+        self.actions.after_idle(self.layout_tools)
         if not enabled:
             button.state(['disabled'])
+
+    def layout_tools(self, _event=None):
+        buttons = self.actions.winfo_children()
+        available = self.actions.winfo_width()
+        gap = _pixels(self.root, 5)
+        height = max((button.winfo_reqheight() for button in buttons), default=0) + gap
+        x = y = 0
+        for button in buttons:
+            needed = button.winfo_reqwidth() + gap
+            if x and x + needed > available:
+                x, y = 0, y + height
+            button.place(x=x, y=y)
+            x += needed
+        self.actions.configure(height=y + height if buttons else 0)
 
     def table(self, columns, rows, *, parent=None, open_row=None, initial=0):
         parent = parent if parent is not None else self.content
@@ -513,7 +578,9 @@ class Desktop:
         for index, (key, header) in enumerate(zip(keys, columns)):
             grid.heading(key, text=header, anchor='w')
             longest = max((metrics.measure(_shown(line[index])) for line in rows), default=0)
-            grid.column(key, width=min(420, max(95, metrics.measure(header) + 24, longest + 20)), minwidth=72)
+            heading = font.nametofont('TkHeadingFont').measure(header) + _pixels(grid, 24)
+            width = max(heading, min(_pixels(grid, 420), longest + _pixels(grid, 20)))
+            grid.column(key, width=width, minwidth=heading, stretch=False)
         for index, line in enumerate(rows):
             grid.insert('', 'end', str(index), values=tuple(_shown(item) for item in line))
         if rows:
@@ -551,8 +618,7 @@ class Desktop:
         window = tk.Toplevel(self.root)
         window.title(title)
         window.transient(self.root)
-        window.geometry('760x510')
-        window.minsize(440, 250)
+        _size_window(window, (760, 510), (560, 250))
         window.columnconfigure(0, weight=1)
         window.rowconfigure(0, weight=1)
         book = ttk.Notebook(window)
@@ -577,10 +643,11 @@ class Desktop:
         tree = ttk.Treeview(readable, columns=('value',), show=('tree', 'headings'), selectmode='browse')
         tree.heading('#0', text='Field', anchor='w')
         tree.heading('value', text='Value', anchor='w')
-        tree.column('#0', width=250, minwidth=145, stretch=False)
+        tree.column('#0', width=_pixels(tree, 250), minwidth=_pixels(tree, 145), stretch=False)
         metrics = font.nametofont('TkDefaultFont')
         width = max((metrics.measure(value) for _depth, _label, value, _group in rows), default=0)
-        tree.column('value', width=max(410, width + 20), minwidth=140, stretch=True)
+        tree.column('value', width=max(_pixels(tree, 410), width + _pixels(tree, 20)),
+                    minwidth=_pixels(tree, 140), stretch=True)
         parents = ['']
         for depth, label, value, group in rows:
             item = tree.insert(parents[depth], 'end', text=label, values=(value,), open=group and depth < 2)
@@ -659,7 +726,7 @@ class Desktop:
         for key, label in (('eth0', 'Ethernet'), ('wlan0', 'Wi-Fi')):
             editor.field(editor.body, label, key, roles[key].title(), choices=('Sentry', 'Admin', 'Portable'))
         ttk.Label(editor.body, text='Use Ethernet when changing the Wi-Fi role. The Wi-Fi connection may drop.',
-                  wraplength=400).grid(column=0, columnspan=2, sticky='w', pady=4)
+                  wraplength=_pixels(editor.window, 400)).grid(column=0, columnspan=2, sticky='w', pady=4)
 
         def save():
             self.action('', 'roles', editor=editor, roles={key: value.lower() for key, value in editor.get().items()})
@@ -1127,7 +1194,7 @@ class Desktop:
 
     def edit_file(self, document):
         editor = Editor(self, f"Edit configuration — {document['id']}")
-        editor.window.geometry('730x500')
+        _size_window(editor.window, (730, 500), (480, 280))
         editor.body.rowconfigure(0, weight=1)
         editor.body.columnconfigure(0, weight=1)
         text = tk.Text(editor.body, wrap='none', font='TkFixedFont', undo=True)
@@ -1163,7 +1230,7 @@ class Desktop:
         editor.field(editor.body, 'TCP port', 'port', feed['port'])
         editor.field(editor.body, 'Allowed browser origin (optional)', 'origin', feed['origin'])
         editor.field(editor.body, 'Replace dashboard access token', 'rotate_token', False)
-        ttk.Label(editor.body, text='Pick loopback for a tunnel or reverse proxy.', wraplength=380).grid(
+        ttk.Label(editor.body, text='Pick loopback for a tunnel or reverse proxy.', wraplength=_pixels(editor.window, 380)).grid(
             columnspan=2, sticky='w', pady=(8, 0))
 
         def configure():
@@ -1192,6 +1259,9 @@ def main():
     options = parser.parse_args()
     if not 1 <= options.port <= 65535:
         parser.error('Port must be between 1 and 65535')
+    if sys.platform == 'win32':
+        # Let Tk render at the laptop display DPI before creating its first window.
+        ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
     Desktop(root, options.port)
     root.mainloop()
