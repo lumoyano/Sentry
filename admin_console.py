@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import baselines
 import config
+import grafana_setup
 import portable
 import probes
 import telemetry
@@ -382,6 +383,8 @@ class Console:
                 payload = self.document(query.get('id', [''])[0])
             elif method == 'GET' and path == '/admin/api/dashboard' and self.dashboard:
                 payload = self.dashboard.snapshot()
+                if self.roles:
+                    payload['grafana_port'] = grafana_setup.installed_port()
             elif method == 'GET' and self.portable and path in ('/admin/api/portable', '/admin/api/portable/report'):
                 detail = path.endswith('/report')
                 values = query.get('id' if detail else 'before', [])

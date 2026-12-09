@@ -1,6 +1,7 @@
 """Native administration for Sentry over a local SSH tunnel."""
 
 import argparse
+from contextlib import closing
 import ctypes
 import http.client
 import ipaddress
@@ -11,6 +12,7 @@ import re
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
@@ -19,7 +21,7 @@ from weakref import WeakKeyDictionary
 
 from admin_client import Client
 from config import CHECK_SWITCHES
-from admin_connection import Tunnel, discover
+from admin_connection import SignInRequired, Tunnel, UnknownHost, discover
 from interface_roles import ROLES, validate_roles
 from target_details import destination_text, display_destination, evidence_path, route_text
 
@@ -27,6 +29,7 @@ from target_details import destination_text, display_destination, evidence_path,
 SETUP_GUIDE = Path(__file__).resolve().parent / 'docs' / 'ADMIN.md'
 GRAFANA_DASHBOARD = Path(__file__).resolve().parent / 'dashboards' / 'sentry-network-health.json'
 GRAFANA_SETUP_HEADING = 'Import the network health dashboard'
+GRAFANA_DASHBOARD_PATH = '/d/sentry-network-health/sentry-network-health'
 
 PAGES = {
     'Monitoring': ('Collection settings', 'Monitored targets'),
@@ -303,7 +306,7 @@ class Editor:
 
 
 class Desktop:
-    def __init__(self, root, port):
+    def __init__(self, root, port, *, managed_start=False):
         self.root, self.port = root, port
         self.local_port, self.tunnel, self.pending_tunnel = port, None, None
         self.token = ''
@@ -318,6 +321,10 @@ class Desktop:
             self.prefs = {}
         if not isinstance(self.prefs, dict):
             self.prefs = {}
+        self.saved_connection = self.prefs.get('connection') or {}
+        if not isinstance(self.saved_connection, dict):
+            self.saved_connection = {}
+        self.known_hosts = self.prefs_path.with_name('known_hosts')
         self.column_orders = self.prefs.get('column_order', {})
         if not isinstance(self.column_orders, dict):
             self.column_orders = {}
@@ -326,6 +333,7 @@ class Desktop:
         self.time_views = WeakKeyDictionary()
         self.busy = False
         self.completed = queue.Queue()
+        self.progress = queue.SimpleQueue()
         self.setup_window = None
         self.setup_view = None
         self.portable_before = None
@@ -414,7 +422,10 @@ class Desktop:
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.after(40, self.receive)
         root.after(2000, self.poll_portable)
-        root.after_idle(self.refresh)
+        if managed_start:
+            root.after_idle(lambda: self.connect_dialog(auto=bool(self.saved_connection)))
+        else:
+            root.after_idle(self.refresh)
 
     def show_setup(self, section=None):
         def focus(view):
@@ -465,21 +476,27 @@ class Desktop:
         self.pending.clear()
         self.refresh()
 
-    def connect_dialog(self):
+    def connect_dialog(self, *, auto=False):
         if self.busy:
             return
         editor = Editor(self, 'Connect to Sentry')
-        host = editor.field(editor.body, 'Pi address or hostname', 'host')
-        editor.field(editor.body, 'SSH username', 'user')
-        editor.field(editor.body, 'SSH port', 'ssh_port', 22)
-        editor.field(editor.body, 'Pi management API port', 'api_port', 8766)
-        editor.field(editor.body, 'SSH key file (optional)', 'identity')
-        editor.field(editor.body, 'Desktop IPv4 for discovery (optional)', 'source')
+        saved = self.saved_connection
+        host = editor.field(editor.body, 'Pi address or hostname', 'host', saved.get('host'))
+        editor.field(editor.body, 'Pi username', 'user', saved.get('user'))
         results = editor.field(editor.body, 'Discovered devices', 'device', '', choices=('No devices found',))
         results.configure(state='disabled')
         choices = {}
-        ttk.Label(editor.body, text='On Windows, OpenSSH opens a window for host verification and passwords.',
-                  wraplength=_pixels(editor.window, 390)).grid(columnspan=2, sticky='w', pady=(8, 0))
+        advanced = ttk.LabelFrame(editor.body, text='Advanced connection settings', padding=6)
+        advanced.columnconfigure(1, weight=1)
+        editor.field(advanced, 'SSH port', 'ssh_port', saved.get('ssh_port', 22))
+        editor.field(advanced, 'Pi management API port', 'api_port', saved.get('api_port', 8766))
+        editor.field(advanced, 'SSH key file', 'identity', saved.get('identity'))
+        ttk.Button(advanced, text='Browse for key…', command=lambda: browse()).grid(sticky='w')
+        editor.field(advanced, 'Desktop IPv4 for discovery', 'source')
+
+        def browse():
+            if path := filedialog.askopenfilename(parent=editor.window, title='Select SSH private key'):
+                editor.values['identity'].set(path)
 
         def choose(_event):
             device = choices.get(results.get())
@@ -494,40 +511,95 @@ class Desktop:
         def search():
             source = editor.values['source'].get().strip()
 
-            def found(devices):
+            def found(result):
                 if not editor.window.winfo_exists():
                     return
                 choices.clear()
-                for item in devices:
-                    choices[f"{item['name']} ({item['address']}:{item['ssh_port']})"] = item
+                for item in result['devices']:
+                    paths = ', '.join(item['adapters'])
+                    choices[f"{item['name']} ({item['address']}:{item['ssh_port']}) via {paths}"] = item
                 results.configure(values=tuple(choices), state='readonly' if choices else 'disabled')
                 editor.values['device'].set('')
-                editor.error.set('Select a device to copy its details.' if choices else 'No reply on this LAN. You can enter an address above.')
+                if len(choices) == 1:
+                    results.current(0)
+                    choose(None)
+                searched = ', '.join(result['searched']) or 'no active IPv4 adapters'
+                failed = ', '.join(result['failed'])
+                message = f"Searched {searched}."
+                if failed:
+                    message += f' Could not search {failed}.'
+                if not choices:
+                    message += ' No Pi replied. Enter its address above.'
+                editor.error.set(message)
 
             self.submit(lambda _client: discover(source), found, editor=editor)
 
-        def connect():
-            if self.busy:
+        def connect(trusted=None, password=None, passphrase=None, attempt=0):
+            if self.busy or not editor.window.winfo_exists():
                 return
             values = editor.get()
             try:
-                tunnel = Tunnel(values['host'].strip(), values['user'].strip(), int(values['ssh_port']),
-                                int(values['api_port']), values['identity'].strip())
+                options = {'host': values['host'].strip(), 'user': values['user'].strip(),
+                           'ssh_port': int(values['ssh_port']), 'api_port': int(values['api_port']),
+                           'identity': values['identity'].strip()}
+                tunnel = Tunnel(options['host'], options['user'], options['ssh_port'],
+                                options['api_port'], options['identity'])
             except (ValueError, OSError) as exc:
                 editor.error.set(str(exc))
                 return
             self.pending_tunnel = tunnel
 
-            def ready(_value):
+            def start(_client):
+                try:
+                    tunnel.wait(self.known_hosts, trusted, password, passphrase)
+                except (UnknownHost, SignInRequired) as prompt:
+                    return prompt
+                except (ValueError, OSError, http.client.HTTPException):
+                    tunnel.close()
+                    raise
+
+            def ready(prompt):
                 self.pending_tunnel = None
-                if editor.window.winfo_exists():
+                if not editor.window.winfo_exists():
+                    tunnel.close()
+                    return
+                if isinstance(prompt, UnknownHost):
+                    tunnel.close()
+                    if messagebox.askyesno('Verify Pi identity',
+                                           f'{prompt.hostname}\n{prompt.fingerprint}\n\n'
+                                           'Compare this fingerprint with a trusted copy. Does it match?',
+                                           parent=editor.window, default=messagebox.NO):
+                        connect(trusted=prompt)
+                    else:
+                        editor.error.set('Connection cancelled. The Pi fingerprint was not saved.')
+                elif isinstance(prompt, SignInRequired):
+                    tunnel.close()
+                    if attempt >= 1:
+                        editor.error.set(str(prompt) + ' Check the Pi username and selected key, then retry.')
+                        return
+                    label = 'SSH key passphrase' if prompt.passphrase else 'Pi SSH password'
+                    secret = simpledialog.askstring(label, label, show='*', parent=editor.window)
+                    if secret:
+                        if prompt.passphrase:
+                            connect(trusted, passphrase=secret, attempt=attempt + 1)
+                        else:
+                            connect(trusted, password=secret, attempt=attempt + 1)
+                    else:
+                        editor.error.set('Sign-in cancelled.')
+                else:
+                    try:
+                        tunnel.save_trust(self.known_hosts)
+                    except OSError as error:
+                        tunnel.close()
+                        editor.error.set(f'Could not save the Pi fingerprint. {error}')
+                        return
+                    self.saved_connection = options
+                    self.save_preferences()
                     editor.window.destroy()
                     self.use_transport(tunnel)
-                else:
-                    tunnel.close()
 
-            self.submit(lambda _client: tunnel.wait(), ready, editor=editor)
-            editor.error.set('Waiting for SSH sign-in and the Pi management API…')
+            self.submit(start, ready, editor=editor)
+            editor.error.set('Connecting to the Pi…')
 
         def cancel(_event=None):
             if self.pending_tunnel:
@@ -540,19 +612,24 @@ class Desktop:
                 cancel()
                 self.use_transport()
 
-        ttk.Button(editor.body, text='Discover on LAN', command=search).grid(sticky='w', pady=5)
-        ttk.Button(editor.buttons, text='Use existing tunnel', command=use_local).pack(side='left')
+        ttk.Button(editor.body, text='Find my Pi', command=search).grid(sticky='w', pady=5)
+        advanced_row = editor.body.grid_size()[1] + 1
+        ttk.Button(editor.body, text='Advanced…', command=lambda: advanced.grid(
+            row=advanced_row, columnspan=2, sticky='ew', pady=4)).grid(sticky='w')
+        ttk.Button(advanced, text='Use local API instead', command=use_local).grid(sticky='w', pady=5)
         ttk.Button(editor.buttons, text='Cancel', command=cancel).pack(side='right')
         ttk.Button(editor.buttons, text='Connect', command=connect).pack(side='right', padx=6)
         editor.window.protocol('WM_DELETE_WINDOW', cancel)
         editor.window.bind('<Escape>', cancel)
         host.focus_set()
+        if auto:
+            editor.window.after_idle(connect)
 
     def submit(self, job, then, *, editor=None, token=None, quiet=False):
         if self.busy:
             return
         self.busy = True
-        client = Client(self.port, self.token if token is None else token)
+        client = Client(self.port, self.token if token is None else token, self.tunnel)
         if not quiet:
             self.status.set('Working…')
         if editor:
@@ -569,6 +646,11 @@ class Desktop:
         threading.Thread(target=worker, daemon=True).start()
 
     def receive(self):
+        while not self.progress.empty():
+            editor, message = self.progress.get_nowait()
+            self.status.set(message)
+            if editor.window.winfo_exists():
+                editor.error.set(message)
         try:
             then, editor, data, error, quiet = self.completed.get_nowait()
         except queue.Empty:
@@ -627,7 +709,7 @@ class Desktop:
             item.destroy()
         self.layout_tools()
         self.access.configure(text='Lock' if self.token else 'Unlock')
-        connection = f'{self.tunnel.host} via SSH' if self.tunnel else f'127.0.0.1:{self.port}'
+        connection = self.tunnel.host if self.tunnel else f'127.0.0.1:{self.port}'
         self.access_text.set(connection + '  |  ' + ('Unlocked' if self.token else 'Read-only'))
         self.apply.state(['disabled'])
         before = self.portable_before
@@ -693,7 +775,8 @@ class Desktop:
         self.actions.configure(height=y + height if buttons else 0)
 
     def save_preferences(self):
-        preferences = {'zone': self.zone.get(), 'precision': self.precision.get(), 'column_order': self.column_orders}
+        preferences = {'zone': self.zone.get(), 'precision': self.precision.get(), 'column_order': self.column_orders,
+                       'connection': self.saved_connection}
         try:
             self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
             scratch = self.prefs_path.with_suffix('.tmp')
@@ -1665,23 +1748,109 @@ class Desktop:
         editor.focus = text
         editor.finish('Validate and save', lambda: self.save(document, {'operation': 'text', 'text': text.get('1.0', 'end-1c')}, editor))
 
-    def dashboard(self, _connections, _profile, data):
+    def dashboard(self, connections, _profile, data):
         feed = data['dashboard']
         api_url = feed['url']
-        grafana_url = urlsplit(api_url)._replace(path='', query='', fragment='').geturl() if api_url else None
-        self.table(('Property', 'Value'), [('Listener', 'Running' if feed['listening'] else 'Stopped'),
-                                            ('Grafana base URL', grafana_url), ('Sentry API URL', api_url),
-                                            ('Bind address', feed['address']),
-                                            ('Port', feed['port']), ('Allowed browser origin', feed['origin']),
-                                            ('Status detail', feed['error'])],
-                   open_row=lambda _index: self.edit_dashboard(feed))
-        self.tool('Properties…', lambda: self.edit_dashboard(feed))
-        self.tool('Copy Grafana base URL', lambda: self.copy(grafana_url, 'Grafana base URL copied'), bool(grafana_url))
+        port = feed.get('grafana_port') or 3000
+        profiles = {item['id']: item for item in (self.workspace or {}).get('profiles', [])}
+        links = {}
+        rows = [('Sentry feed', 'Running' if feed['listening'] else 'Stopped'),
+                ('Sentry API URL', api_url), ('Feed status', feed['error'])]
+        for interface, label in (('wlan0', 'Wi-Fi'), ('eth0', 'Ethernet')):
+            profile = profiles.get(interface) or {}
+            identity = (connections or {}).get(interface, {}).get('connection', {})
+            addresses = profile.get('addresses', identity.get('ipv4', []))
+            addresses = sorted(addresses, key=lambda address: ipaddress.ip_interface(address).ip.is_link_local)
+            url = f'http://{ipaddress.ip_interface(addresses[0]).ip}:{port}' if addresses else None
+            links[label] = url
+            rows.append((f'Grafana via {label}', url or 'Interface has no IPv4 address'))
+        self.table(('Property', 'Value'), rows, open_row=lambda _index: self.edit_dashboard(feed))
+        self.tool('Set up Grafana on this Pi…', lambda: self.setup_grafana(feed), self.tunnel is not None)
+        for label, url in links.items():
+            dashboard = url + GRAFANA_DASHBOARD_PATH if url else None
+            self.tool(f'Open via {label}', lambda value=dashboard: webbrowser.open(value), bool(dashboard))
+            self.tool(f'Copy {label} URL', lambda value=dashboard: self.copy(value, 'Grafana URL copied'), bool(dashboard))
+        self.tool('Test dashboard connection', lambda: self.test_grafana(links), any(links.values()))
+        self.tool('Feed settings…', lambda: self.edit_dashboard(feed))
         self.tool('Copy Sentry API URL', lambda: self.copy(api_url, 'Sentry API URL copied'), bool(api_url))
         self.tool('Copy data token', lambda: self.copy(feed['token'], 'Dashboard token copied'), bool(feed['token']))
-        self.tool('Grafana setup…', lambda: self.show_setup(GRAFANA_SETUP_HEADING))
-        self.tool('Copy import file path', lambda: self.copy(str(GRAFANA_DASHBOARD), 'Grafana import file path copied'),
+        self.tool('Manual Grafana setup…', lambda: self.show_setup(GRAFANA_SETUP_HEADING))
+        self.tool('Copy import file path', lambda: self.copy(str(GRAFANA_DASHBOARD), 'Dashboard file path copied'),
                   GRAFANA_DASHBOARD.is_file())
+
+    def test_grafana(self, links):
+        def probe(_client):
+            results = []
+            for label, url in links.items():
+                if not url:
+                    results.append(f'{label}: no Pi address')
+                    continue
+                endpoint = urlsplit(url)
+                try:
+                    client = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=3)
+                    with closing(client):
+                        client.request('GET', '/api/health')
+                        response = client.getresponse()
+                        healthy = response.status == 200 and json.loads(response.read(16384)).get('database') == 'ok'
+                except (OSError, ValueError, AttributeError, http.client.HTTPException):
+                    healthy = False
+                results.append(f"{label}: {'Grafana is ready' if healthy else 'No healthy Grafana response'}")
+            return '\n'.join(results)
+
+        self.submit(probe, lambda report: messagebox.showinfo('Dashboard connection', report, parent=self.root))
+
+    def setup_grafana(self, feed):
+        editor = Editor(self, 'Set up Grafana on this Pi')
+        editor.field(editor.body, 'Grafana port', 'port', feed.get('grafana_port') or 3000)
+        ttk.Label(editor.body, text='Grafana will require sign-in and serve both Pi addresses over HTTP. '
+                  'Use its links on your trusted local networks.',
+                  wraplength=_pixels(editor.window, 400)).grid(columnspan=2, sticky='w', pady=8)
+        tunnel = self.tunnel
+
+        def setup():
+            try:
+                port = int(editor.get()['port'])
+                if not 1024 <= port <= 65535:
+                    raise ValueError
+            except ValueError:
+                editor.error.set('Enter a port from 1024 to 65535.')
+                return
+
+            def install(client):
+                if not feed['enabled']:
+                    client.admin('dashboard', {'enabled': True, 'address': '127.0.0.1', 'port': feed['port'],
+                                               'origin': feed['origin'], 'revision': feed['revision']})
+                return tunnel.grafana_setup(port, lambda message: self.progress.put((editor, message)))
+
+            def installed(result):
+                if editor.window.winfo_exists():
+                    editor.window.destroy()
+                if password := result.get('password'):
+                    first = Editor(self, 'Grafana first sign-in')
+                    first.field(first.body, 'Username', 'login', 'admin', readonly=True)
+                    first.field(first.body, 'Temporary password', 'password', password, readonly=True)
+                    host = f'[{tunnel.host}]' if ':' in tunnel.host else tunnel.host
+                    browser_url = f'http://{host}:{port}{GRAFANA_DASHBOARD_PATH}'
+                    ttk.Button(first.body, text='Open dashboard', command=lambda: webbrowser.open(browser_url)).grid(sticky='w')
+                    ttk.Label(first.body, text='Sign in using either Pi address, then replace this password in Grafana.',
+                              wraplength=_pixels(first.window, 400)).grid(columnspan=2, sticky='w', pady=6)
+
+                    def acknowledge():
+                        def done(_result):
+                            if first.window.winfo_exists():
+                                first.window.destroy()
+                            self.refresh('Grafana first sign-in confirmed.')
+
+                        self.submit(lambda _client: tunnel.grafana_setup(
+                            port, lambda message: self.progress.put((first, message)), acknowledge=True),
+                                    done, editor=first)
+
+                    first.finish('I signed in', acknowledge)
+                self.refresh('Grafana is ready. Open it via Wi-Fi or Ethernet.')
+
+            self.submit(install, installed, editor=editor)
+
+        editor.finish('Set up Grafana', setup)
 
     def copy(self, text, message):
         self.root.clipboard_clear()
@@ -1720,15 +1889,20 @@ class Desktop:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--port', type=int, default=8766, help='local SSH forwarding port')
+    parser.add_argument('--port', type=int, help='advanced option for an existing local API connection')
     options = parser.parse_args()
-    if not 1 <= options.port <= 65535:
+    if options.port is not None and not 1 <= options.port <= 65535:
         parser.error('Port must be between 1 and 65535')
     if sys.platform == 'win32':
         # Let Tk render at the laptop display DPI before creating its first window.
         ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
-    Desktop(root, options.port)
+    try:
+        Desktop(root, options.port or 8766, managed_start=options.port is None)
+    except (ValueError, OSError, tk.TclError) as error:
+        messagebox.showerror('Sentry Admin could not start', str(error), parent=root)
+        root.destroy()
+        return
     root.mainloop()
 
 

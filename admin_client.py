@@ -6,9 +6,10 @@ from urllib.parse import urlencode
 
 
 class Client:
-    def __init__(self, port, token=''):
+    def __init__(self, port, token='', transport=None):
         self.port = port
         self.token = token
+        self.transport = transport
 
     def request(self, path, body=None, *, text=False, timeout=6):
         headers = {}
@@ -18,13 +19,19 @@ class Client:
         if body is not None:
             data = json.dumps(body, allow_nan=False).encode()
             headers.update({'Content-Type': 'application/json', 'Origin': f'http://127.0.0.1:{self.port}'})
-        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
+        conn = (self.transport.connection(timeout) if self.transport else
+                http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout))
         try:
             conn.request('GET' if body is None else 'POST', path, body=data, headers=headers)
             response = conn.getresponse()
             raw = response.read().decode('utf-8')
+        except EOFError as error:
+            raise OSError('The Pi connection closed before it returned a complete response.') from error
         finally:
-            conn.close()
+            if self.transport:
+                conn.finish()
+            else:
+                conn.close()
         if response.status != 200:
             error = json.loads(raw).get('error') if response.headers.get_content_type() == 'application/json' else None
             raise ValueError(error or f'Sentry returned HTTP {response.status}')

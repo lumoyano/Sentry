@@ -247,3 +247,27 @@ class DesktopTablesTest(unittest.TestCase):
         self.assertEqual(values['speed']['provider'], 'cloudflare')
         self.assertEqual(values['speed']['max_tests_per_day'], 30)
         self.assertFalse(any((values['hourly_speed'], values['baseline_speed'], values['speed']['automatic'])))
+
+    def test_grafana_links_follow_each_live_pi_interface(self):
+        app = self.app
+        feed = {'url': 'http://127.0.0.1:8770/v1/', 'listening': True, 'token': '', 'error': None,
+                'grafana_port': 3100}
+        app.workspace = {'profiles': [{'id': 'wlan0', 'addresses': ['192.0.2.8']},
+                                      {'id': 'eth0', 'addresses': ['169.254.17.4']}]}
+        with patch('admin_desktop.webbrowser.open') as browser:
+            app.dashboard({}, None, {'dashboard': feed})
+            buttons = {button['text']: button for button in descendants(app.actions, ttk.Button)}
+            buttons['Open via Wi-Fi'].invoke()
+            browser.assert_called_with('http://192.0.2.8:3100/d/sentry-network-health/sentry-network-health')
+            buttons['Open via Ethernet'].invoke()
+            browser.assert_called_with('http://169.254.17.4:3100/d/sentry-network-health/sentry-network-health')
+            for widget in (*app.content.winfo_children(), *app.actions.winfo_children()):
+                widget.destroy()
+            app.workspace['profiles'][0]['addresses'] = []
+            app.workspace['profiles'][1]['addresses'] = ['198.51.100.7']
+            app.dashboard({}, None, {'dashboard': feed})
+            buttons = {button['text']: button for button in descendants(app.actions, ttk.Button)}
+            self.assertTrue(buttons['Open via Wi-Fi'].instate(['disabled']))
+            buttons['Open via Ethernet'].invoke()
+            browser.assert_called_with('http://198.51.100.7:3100/d/sentry-network-health/sentry-network-health')
+            self.root.update_idletasks()
