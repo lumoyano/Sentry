@@ -1,5 +1,5 @@
 param(
-    [string]$PiAddress = '192.168.8.124',
+    [string]$PiAddress = '192.168.8.128',
     [string]$PiUser = 'redleader',
     [switch]$Restore
 )
@@ -13,7 +13,7 @@ if (-not $ssh) {
     throw 'The Windows OpenSSH Client is required.'
 }
 $sshOptions = @('-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=ask')
-if ($PiAddress -eq '192.168.8.124') {
+if ($PiAddress -eq '192.168.8.128') {
     $knownHosts = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.ssh/known_hosts'
     if (Test-Path -LiteralPath $knownHosts) {
         & ssh-keygen.exe -F $PiAddress -f $knownHosts *> $null
