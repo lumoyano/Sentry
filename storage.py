@@ -5,6 +5,7 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime, timezone
+from target_details import destination_text, evidence_path, route_text
 
 
 SCHEMA = '''
@@ -97,6 +98,7 @@ def _incident(row, db=None):
         'status': 'open' if end is None else 'closed', 'started_at': utc(row['started_at']),
         'ended_at': None if end is None else utc(end), 'coverage': row['coverage'],
         'observed_window_s': None if end is None or closure_reason else round(max(0, end - row['started_at']), 3),
+        'opening_path': evidence_path(opening), 'recovery_path': evidence_path(recovery),
         'duration_bounds': bounds, 'opening': opening, 'recovery': recovery, 'closure_reason': closure_reason,
     }
     if db is not None:
@@ -116,6 +118,13 @@ def _report(incident):
         f"- {'Policy changed at' if incident['closure_reason'] else 'End'}: {incident['ended_at']}",
         f"- Coverage: {incident['coverage']}",
     ]
+    opening_path = incident.get('opening_path') or evidence_path(incident.get('opening'))
+    recovery_path = incident.get('recovery_path') or evidence_path(incident.get('recovery'))
+    if destination := destination_text(opening_path or {}):
+        lines.append(f'- Opening destination: {destination}')
+    for label, path in (('Opening', opening_path), ('Recovery', recovery_path)):
+        if path and path['route']:
+            lines.append(f"- {label} path ({path['observation']} observation at {path['observed_at']}): {route_text(path['route'])}")
     if incident['closure_reason']:
         reason = ('this target was removed from the configuration' if incident['closure_reason'] == 'target_removed'
                   else 'incident tracking was disabled for this target')

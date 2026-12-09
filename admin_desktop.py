@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 
 from admin_client import Client
 from admin_connection import Tunnel, discover
+from target_details import destination_text, display_destination, evidence_path, route_text
 
 
 SETUP_GUIDE = Path(__file__).resolve().parent / 'docs' / 'ADMIN.md'
@@ -598,9 +599,18 @@ class Desktop:
 
     def paths(self, _connections, _profile, data):
         records = data['paths']['targets']
-        self.table(('Target', 'Status', 'Paths'), [(item['label'], item['state'], ' | '.join(
-            f"{key}: {path['result']}" + (f" via {path['route']['next_hop']}" if (path.get('route') or {}).get('next_hop') else '')
-            for key, path in item['paths'].items())) for item in records],
+
+        def cells(item):
+            destinations = []
+            paths = []
+            for key, path in item['paths'].items():
+                if target := destination_text({'destination': item.get('destination'), **path}):
+                    destinations.append(target)
+                route = route_text(path['route']) if path.get('route') else key
+                paths.append(f"{route} · {path['result']}")
+            return item['label'], ' | '.join(dict.fromkeys(destinations)), item['state'], ' | '.join(paths)
+
+        self.table(('Target', 'Destination', 'Status', 'Paths'), [cells(item) for item in records],
                    open_row=lambda index: self.show_event('Target path data', records[index]))
 
     def save(self, document, change, editor):
@@ -618,7 +628,7 @@ class Desktop:
         names = {doc['id']: doc['name'] for doc in self.workspace['documents']}
         edit = lambda index: self.load_target(profile, records[index])
         selected = self.table(('Name', 'Address or URL', 'Role', 'Seconds', 'On failure', 'Source'),
-                              [(item.get('label', item['name']), item.get('ping', item.get('url')), item['role'],
+                              [(item.get('label', item['name']), display_destination(item.get('ping') or item['url']), item['role'],
                                 item['interval_s'], 'Incident' if item.get('incident_on_failure', True) else 'Status only',
                                 names.get(item['document'])) for item in records], open_row=edit)
         self.tool('Add…', lambda: self.load_target(profile, None))
@@ -744,20 +754,29 @@ class Desktop:
 
         def check_cells(record):
             sample, name, reading = record
-            return (sample['observed_at'], name, reading['result'], reading.get('latency_ms'),
+            return (sample['observed_at'], reading.get('label') or name, destination_text(reading),
+                    reading['result'], reading.get('latency_ms'),
                     reading.get('http_status'), (reading.get('reason') or '').replace('_', ' '))
 
         checks_tab = tab_for('Regular checks')
-        self.event_table(('Observed (UTC)', 'Check', 'Result', 'Latency (ms)', 'HTTP status', 'Reason'), regular, check_cells,
+        self.event_table(('Observed (UTC)', 'Check', 'Destination', 'Result', 'Latency (ms)', 'HTTP status', 'Reason'),
+                         regular, check_cells,
                          title='Regular check data', parent=checks_tab,
                          payload=lambda item: {'check': item[1], 'reading': item[2], 'round': item[0]})
         summary = f'{len(samples)} recent collection rounds' if samples else 'No regular rounds recorded for this profile yet.'
         ttk.Label(checks_tab, text=summary).pack(anchor='w', padx=4, pady=4)
 
-        self.event_table(('Started (UTC)', 'Kind', 'Completed (UTC)', 'Applications'), periodic['diagnostics'],
-                         lambda entry: (entry['started_at'], entry['kind'], entry['completed_at'], ', '.join(
-                             f"{key}: {item['result']}" for key, item in
-                             (entry.get('measurements') or {}).get('program_checks', {}).items())),
+        def diagnostic_cells(entry):
+            checks = (entry.get('measurements') or {}).get('program_checks', {})
+            details = []
+            for key, item in checks.items():
+                destination = destination_text(item)
+                name = item.get('label') or key
+                label = f'{name} · {destination}' if destination else name
+                details.append(f"{label} · {item['result']}")
+            return entry['started_at'], entry['kind'], entry['completed_at'], ' | '.join(details)
+
+        self.event_table(('Started (UTC)', 'Kind', 'Completed (UTC)', 'Applications'), periodic['diagnostics'], diagnostic_cells,
                          title='Diagnostic run data', parent=tab_for('Diagnostic runs'))
 
         def baseline_cells(entry):
@@ -775,8 +794,9 @@ class Desktop:
         speed_tab = tab_for('Speed tests')
         speed_records = [(entry, item) for entry in speed['tests']
                          if (item := (entry.get('measurements') or {}).get('speed', {})) is not None]
-        self.event_table(('When (UTC)', 'Kind', 'Result', 'Download (Mbps)'), speed_records,
+        self.event_table(('When (UTC)', 'Kind', 'Destination', 'Result', 'Download (Mbps)'), speed_records,
                          lambda pair: (pair[0]['completed_at'] or pair[0]['started_at'], pair[0]['kind'],
+                                       destination_text(pair[1]),
                                        pair[1].get('result', 'pending'), pair[1].get('mbps')),
                          title='Speed test data', parent=speed_tab, payload=lambda pair: pair[0])
         if speed['enabled']:
@@ -816,9 +836,16 @@ class Desktop:
 
     def incidents(self, _connections, _profile, data):
         records = data['incidents']['incidents']
-        selected = self.event_table(('ID', 'Target', 'State', 'Start (UTC)', 'End (UTC)', 'Coverage'), records,
-                                    lambda item: (item['id'], item['target'], item['status'], item['started_at'],
-                                                  item['ended_at'], item.get('coverage')), title='Incident data')
+
+        def cells(item):
+            opening = item['opening'] or {}
+            reading = (opening.get('first') or {}).get('reading') or {}
+            path = item.get('opening_path') or evidence_path(opening) or {}
+            return (item['id'], reading.get('label') or item['target'], destination_text(path),
+                    route_text(path.get('route')), item['status'], item['started_at'], item['ended_at'], item.get('coverage'))
+
+        selected = self.event_table(('ID', 'Target', 'Destination', 'Opening path', 'State', 'Start (UTC)',
+                                     'End (UTC)', 'Coverage'), records, cells, title='Incident data')
         self.tool('Save report…', lambda: self.export_incident(records[selected()]) if selected() is not None else None,
                   bool(records))
 

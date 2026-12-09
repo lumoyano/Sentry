@@ -55,6 +55,8 @@ Open **Operations → Diagnostics and baselines → Regular checks** to see rece
 
 Double-click a connection, path, regular check, diagnostic run, baseline, speed test, incident, or collection gap to open its recorded data. You can also select a row and press **Enter**. The **Readable** tab groups labeled fields and lets you expand details. The **JSON** tab shows the original record. Use **Copy readable text** or **Copy JSON** to copy either format. A regular check includes its full collection round, and an incident includes its saved evidence. Use **Save report…** in the incident list to export a closed incident's Markdown report.
 
+Regular checks and Target paths show each name with its destination. Incidents show the destination and the recorded opening path. Open an incident to review its opening and recovery routes separately, including the interface, source IPv4, and any next hop. A route marked unavailable has no matching recorded route evidence. HTTP destinations omit URL query parameters in result data.
+
 ## 3. Publish dashboard data
 
 1. Open **Configuration → Dashboard data → Properties…** and check **Enable dashboard listener**.

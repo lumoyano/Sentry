@@ -1,6 +1,7 @@
 """Bounded probes for an operator-configured IPv4 bench."""
 
 import http.client
+import ipaddress
 import math
 import os
 import re
@@ -14,6 +15,7 @@ from threading import Timer
 from urllib.parse import urlsplit
 
 from resolver import DNSError
+from target_details import display_destination
 
 
 def result(state, reason=None, latency_ms=None, **metrics):
@@ -166,22 +168,28 @@ def _route_context(routes, address, require_upstream):
 
 def check(endpoint, interface, timeout, resolver=None, routes=None, require_upstream=False):
     ping = 'ping' in endpoint
-    host = endpoint['ping'] if ping else urlsplit(endpoint['url']).hostname
+    target = endpoint['ping'] if ping else endpoint['url']
+    destination = {'destination': display_destination(target)}
+    host = target if ping else urlsplit(target).hostname
     started = time.monotonic()
     if host == '@gateway':
         host = routes.gateway() if routes else None
         if host is None:
-            return result('unavailable', 'no_default_gateway')
+            return result('unavailable', 'no_default_gateway', **destination)
     try:
         address = resolver.resolve(host, timeout) if resolver else host
     except DNSError as exc:
-        return result('unavailable', str(exc))
+        return result('unavailable', str(exc), **destination)
+    try:
+        destination['destination_ipv4'] = str(ipaddress.IPv4Address(address))
+    except ipaddress.AddressValueError:
+        pass
     route, blocked = _route_context(routes, address, require_upstream)
     if blocked:
-        return blocked
+        return {**blocked, **destination}
     remaining = timeout - (time.monotonic() - started)
     if remaining <= 0:
-        return result('unavailable', 'probe_setup_timeout')
+        return result('unavailable', 'probe_setup_timeout', route=route, **destination)
     reading = (_ping(address, interface, remaining) if ping else
                _http(endpoint['url'], address, interface, remaining, endpoint.get('expected_body'),
                      endpoint.get('expected_status', 200)))
@@ -189,23 +197,28 @@ def check(endpoint, interface, timeout, resolver=None, routes=None, require_upst
         reading['resolved_ipv4'] = address
     if route:
         reading['route'] = route
-    return reading
+    return {**reading, **destination}
 
 
 def measure_speed(settings, interface, resolver=None, routes=None, require_upstream=False):
     host = urlsplit(settings['url']).hostname
+    destination = {'destination': display_destination(settings['url'])}
     started = time.monotonic()
     try:
         address = resolver.resolve(host, settings['timeout_s']) if resolver else host
     except DNSError as exc:
-        return result('unavailable', str(exc))
+        return result('unavailable', str(exc), **destination)
+    try:
+        destination['destination_ipv4'] = str(ipaddress.IPv4Address(address))
+    except ipaddress.AddressValueError:
+        pass
     route, blocked = _route_context(routes, address, require_upstream)
     if blocked:
-        return blocked
+        return {**blocked, **destination}
     remaining = settings['timeout_s'] - (time.monotonic() - started)
     if remaining <= 0:
-        return result('unavailable', 'dns_timeout')
-    reading = _http(settings['url'], address, interface, remaining, speed_bytes=settings['bytes'])
+        return result('unavailable', 'dns_timeout', route=route, **destination)
+    reading = {**_http(settings['url'], address, interface, remaining, speed_bytes=settings['bytes']), **destination}
     if route:
         reading['route'] = route
     if 'mbps' in reading and reading['mbps'] < settings['min_mbps']:

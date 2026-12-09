@@ -24,11 +24,13 @@ import insights
 import network_check
 import probes
 import storage
+import target_details
 import telemetry
 from resolver import Resolver
 
 
 SPEED_REQUEST_TTL = 900
+STATUS_ROLES = {'gateway': 'gateway', 'uplink': 'uplink', 'host': 'monitored_hosts', 'service': 'monitored_services'}
 
 
 @contextmanager
@@ -53,13 +55,20 @@ def round_checks(settings, workers, endpoints=None, resolver=None, network_ready
     checks = {key: probes.carrier(interface)} if interface else {}
     endpoints = settings['endpoints'] if endpoints is None else endpoints
     ready = telemetry.in_configured_subnet(settings) if network_ready is None else network_ready
+
+    def mark_targets(state, reason):
+        checks.update((endpoint['name'], probes.result(state, reason,
+                      destination=target_details.display_destination(endpoint.get('ping') or endpoint['url'])))
+                      for endpoint in endpoints)
+
     if not ready:
-        return {name: probes.result('skipped', 'outside_configured_subnet')
-                for name in (*checks, *(endpoint['name'] for endpoint in endpoints))}
+        checks = {name: probes.result('skipped', 'outside_configured_subnet') for name in checks}
+        mark_targets('skipped', 'outside_configured_subnet')
+        return checks
     if interface and checks[key]['result'] != 'pass':
         reason = checks[key]['reason']
         state = 'skipped' if reason == 'carrier_down' else 'unavailable'
-        checks.update((endpoint['name'], probes.result(state, reason)) for endpoint in endpoints)
+        mark_targets(state, reason)
         if routes and settings.get('route_anchor'):
             routes.observe_anchor('skipped', settings['interval_s'])
         return checks
@@ -92,12 +101,17 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
         for endpoint in settings['endpoints']:
             if 'hourly_url' in endpoint:
                 program = {'name': endpoint['name'], 'url': endpoint['hourly_url']}
+                if 'label' in endpoint:
+                    program['label'] = endpoint['label']
                 if 'hourly_expected_body' in endpoint:
                     program['expected_body'] = endpoint['hourly_expected_body']
                 programs.append(program)
         if programs:
             program_checks = round_checks(settings, None, programs, resolver, routes=routes)
             program_checks.pop(telemetry.link_key(settings), None)
+            for program in programs:
+                if 'label' in program:
+                    program_checks[program['name']]['label'] = program['label']
     speed = None
     if speed_blocker is None:
         interface = settings['interface']
@@ -107,6 +121,7 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
             speed = probes.result('skipped', 'carrier_not_ready')
         else:
             speed = probes.measure_speed(settings['speed'], interface, resolver, routes, bool(settings.get('route_anchor')))
+        speed.setdefault('destination', target_details.display_destination(settings['speed']['url']))
     summary = {}
     for name in dict.fromkeys(name for reading in readings for name in reading):
         checks = [reading[name] for reading in readings if name in reading]
@@ -378,6 +393,9 @@ def profile_key(settings):
 
 def profile_status(db, now, settings):
     status = storage.status(db, now, settings['interval_s'] * 3, settings['endpoints'], settings['configuration_id'])
+    for endpoint in settings['endpoints']:
+        status[STATUS_ROLES[endpoint['role']]][endpoint['name']].setdefault(
+            'destination', target_details.display_destination(endpoint.get('ping') or endpoint['url']))
     latest = status['latest'] or {}
     status['connection'] = latest.get('connection') or telemetry.identity(settings)
     if not status['stale'] and status['connection'].get('capture_state') == 'standby':
@@ -403,7 +421,6 @@ def connection_overview(profiles, now):
 
 def paths_overview(profiles, now):
     grouped = {}
-    roles = {'gateway': 'gateway', 'uplink': 'uplink', 'host': 'monitored_hosts', 'service': 'monitored_services'}
     for key, settings in profiles.items():
         try:
             with closing(storage.connect(settings['database'], read_only=True)) as db:
@@ -415,11 +432,14 @@ def paths_overview(profiles, now):
             target = endpoint.get('ping') or endpoint['url']
             # Each interface gateway is its own target even though the selector has the same spelling.
             group_key = name, target if target != '@gateway' else key
-            group = grouped.setdefault(group_key, {'name': name, 'label': endpoint.get('label', name), 'paths': {}})
-            reading = status.get(roles[endpoint['role']], {}).get(name, {})
+            destination = target_details.display_destination(target)
+            group = grouped.setdefault(group_key, {'name': name, 'label': endpoint.get('label', name),
+                                                   'destination': destination, 'paths': {}})
+            reading = status.get(STATUS_ROLES[endpoint['role']], {}).get(name, {})
             group['paths'][key] = {'connection': telemetry.identity(settings)['name'], 'profile_status': status['status'],
                                    'result': reading.get('result', 'unavailable'), 'reason': reading.get('reason'),
                                    'observed_at': reading.get('observed_at'), 'stale': reading.get('stale', True) or status.get('stale', True),
+                                   'destination': destination, 'destination_ipv4': target_details.destination_ipv4(reading),
                                    'route': reading.get('route'), 'incident_on_failure': endpoint.get('incident_on_failure', True)}
     for group in grouped.values():
         readings = list(group['paths'].values())

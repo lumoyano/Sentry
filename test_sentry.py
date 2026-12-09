@@ -24,6 +24,7 @@ import probes
 import resolver
 import storage
 import telemetry
+import target_details
 import struct
 
 
@@ -37,6 +38,34 @@ class IncidentsTest(unittest.TestCase):
     def sample(self, db, at, result, missed=0):
         storage.add_sample(db, at, {'checks': {'service_1': probes.result(result)},
                                     'flag': result == 'fail', 'missed_rounds': missed}, 2, 2)
+
+    def test_gateway_incident_exposes_historical_opening_and_recovery_routes(self):
+        routed = {'interface': 'eth0', 'source_ipv4': '192.0.2.15', 'next_hop': '192.0.2.1',
+                  'destination_ipv4': '198.51.100.1', 'kind': 'routed'}
+        direct = {'interface': 'eth0', 'source_ipv4': '198.51.100.15', 'next_hop': None,
+                  'destination_ipv4': '198.51.100.1', 'kind': 'on_link'}
+        with closing(storage.connect(self.path)) as db, db:
+            # Older recordings have a route inside the reading and no separate destination field.
+            storage.track(db, 'unreachable', 'home_gateway', 10, probes.result('fail', 'no_reply', route=routed), 1, 1)
+            storage.track(db, 'unreachable', 'home_gateway', 15, probes.result('pass', route=direct), 1, 1)
+            incident = storage.incidents(db, 1)[0]
+        self.assertEqual(incident['opening_path']['route'], routed)
+        self.assertEqual(incident['recovery_path']['route'], direct)
+        self.assertEqual(target_details.destination_text(incident['opening_path']), '198.51.100.1')
+        report = storage._report(incident)
+        self.assertIn('192.0.2.15 → 192.0.2.1 → 198.51.100.1', report)
+        self.assertIn('198.51.100.15 → 198.51.100.1 (on-link)', report)
+
+    def test_missing_opening_route_is_not_replaced_with_recovery(self):
+        with closing(storage.connect(self.path)) as db, db:
+            storage.track(db, 'unreachable', 'home_gateway', 10,
+                          probes.result('fail', 'no_reply', destination='192.0.2.1'), 1, 1)
+            recovered = {'interface': 'eth0', 'destination_ipv4': '192.0.2.1', 'kind': 'on_link'}
+            storage.track(db, 'unreachable', 'home_gateway', 15, probes.result('pass', route=recovered), 1, 1)
+            incident = storage.incidents(db, 1)[0]
+        self.assertEqual(incident['opening_path']['destination'], '192.0.2.1')
+        self.assertIsNone(incident['opening_path']['route'])
+        self.assertEqual(incident['recovery_path']['route'], recovered)
 
     def test_failure_and_recovery_reset_candidate_on_gap_and_keep_open_id_on_restart(self):
         with closing(storage.connect(self.path)) as db, db:
@@ -211,6 +240,14 @@ class IncidentsTest(unittest.TestCase):
 
 
 class ScheduleTest(unittest.TestCase):
+    def test_destination_survives_an_unavailable_route_and_omits_query(self):
+        routes = telemetry.RouteInspector('eth0')
+        with patch.object(routes, 'lookup', return_value=None):
+            result = probes.check({'url': 'https://192.0.2.1/health?secret=sample'}, 'eth0', 1, routes=routes)
+        self.assertEqual(result['reason'], 'no_interface_route')
+        self.assertEqual(result['destination'], 'https://192.0.2.1/health')
+        self.assertEqual(result['destination_ipv4'], '192.0.2.1')
+
     def test_explicit_inventory_loads_every_host_and_supports_a_dynamic_gateway(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
