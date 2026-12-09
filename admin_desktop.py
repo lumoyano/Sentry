@@ -716,6 +716,8 @@ class Desktop:
         for label, key, default in COLLECTION:
             editor.field(collection, label, key, raw.get(key, default))
         editor.field(peer, 'Download peer URL', 'url', speed.get('url'))
+        editor.field(peer, 'Upload peer URL (optional)', 'upload_url', speed.get('upload_url'))
+        editor.field(peer, 'Upload bytes', 'upload_bytes', speed.get('upload_bytes', 1024**2))
         for label, key, default in SPEED:
             editor.field(peer, label, 'speed_' + key, speed.get(key, default))
         editor.field(peer, 'Run automatically on high latency', 'automatic', speed.get('automatic', True))
@@ -731,6 +733,12 @@ class Desktop:
                 if values['url'].strip():
                     patch['speed'] = {'url': values['url'].strip(), 'automatic': values['automatic'],
                                       **{key: type(default)(values['speed_' + key]) for _label, key, default in SPEED}}
+                    if values['upload_url'].strip():
+                        patch['speed'].update(upload_url=values['upload_url'].strip(),
+                                              upload_bytes=int(values['upload_bytes']))
+                elif values['upload_url'].strip():
+                    editor.error.set('Enter a download peer URL to use an upload peer.')
+                    return
                 else:
                     patch.update(speed=None, hourly_speed=False, baseline_speed=False)
             except ValueError:
@@ -782,13 +790,15 @@ class Desktop:
         def baseline_cells(entry):
             item = entry['measurements']
             measurement = item.get('speed') or {}
+            upload = measurement.get('upload') or {}
             speed_result = measurement.get('result') or item.get('speed_skip_reason')
             return (item.get('kind'), item.get('from'), item.get('through'), item.get('state'),
                     f"{item.get('rounds', 0)}/{item.get('expected_rounds', 0)}", measurement.get('mbps'),
+                    upload.get('mbps'),
                     speed_result.replace('_', ' ') if speed_result else None)
 
         baseline_tab = tab_for('Baselines')
-        self.event_table(('Kind', 'From (UTC)', 'Through (UTC)', 'Status', 'Rounds', 'Download (Mbps)', 'Speed result'),
+        self.event_table(('Kind', 'From (UTC)', 'Through (UTC)', 'Status', 'Rounds', 'Download (Mbps)', 'Upload (Mbps)', 'Download result'),
                          [entry for entry in baseline['recent'] if entry.get('measurements')], baseline_cells,
                          title='Baseline data', parent=baseline_tab)
         if baseline['queued']:
@@ -797,10 +807,14 @@ class Desktop:
         speed_tab = tab_for('Speed tests')
         speed_records = [(entry, item) for entry in speed['tests']
                          if (item := (entry.get('measurements') or {}).get('speed', {})) is not None]
-        self.event_table(('When (UTC)', 'Kind', 'Destination', 'Result', 'Download (Mbps)'), speed_records,
-                         lambda pair: (pair[0]['completed_at'] or pair[0]['started_at'], pair[0]['kind'],
-                                       destination_text(pair[1]),
-                                       pair[1].get('result', 'pending'), pair[1].get('mbps')),
+        def speed_cells(record):
+            entry, download = record
+            upload = download.get('upload') or {}
+            return (entry['completed_at'] or entry['started_at'], entry['kind'], destination_text(download),
+                    download.get('result', 'pending'), download.get('mbps'), upload.get('result'), upload.get('mbps'))
+
+        self.event_table(('When (UTC)', 'Kind', 'Download peer', 'Download result', 'Download (Mbps)',
+                          'Upload result', 'Upload (Mbps)'), speed_records, speed_cells,
                          title='Speed test data', parent=speed_tab, payload=lambda pair: pair[0])
         if speed['enabled']:
             ttk.Label(speed_tab, text=f"Attempts in 24 hours: {speed['budget']['used']}/{speed['budget']['limit']}").pack(anchor='w', padx=4)

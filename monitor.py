@@ -381,6 +381,8 @@ def speed_status(db, now, settings, limit):
     return {'enabled': speed is not None, 'connection': telemetry.identity(settings),
             'peer': urlsplit(speed['url']).hostname if speed else None,
             'configured_bytes': speed['bytes'] if speed else None,
+            'upload_peer': urlsplit(speed['upload_url']).hostname if speed and 'upload_url' in speed else None,
+            'configured_upload_bytes': speed.get('upload_bytes') if speed else None,
             'automatic': speed['automatic'] if speed else False,
             'scheduled': {'hourly': bool(speed and settings['hourly_speed']),
                           'daily_baseline': bool(speed and settings['baseline_speed'])},
@@ -617,7 +619,11 @@ def main():
     throughput.add_argument('target', help='on-link IPv4 iperf3 peer')
     throughput.add_argument('--port', type=int, default=5201)
     throughput.add_argument('--download', action='store_true', help='reverse the transfer direction')
-    for command in (wifi, devices, neighbor, dns, throughput):
+    wan = subcommands.add_parser('wan-speed', help='run bounded HTTP download and upload tests over a routed interface')
+    wan.add_argument('--download-url', required=True, help='URL that serves at least 2 MiB')
+    wan.add_argument('--upload-url', required=True, help='URL that accepts a 1 MiB HTTP POST')
+    wan.add_argument('--dns-server', help='use this IPv4 DNS server on the selected interface')
+    for command in (wifi, devices, neighbor, dns, throughput, wan):
         command.add_argument('--interface', required=True)
     compare = subcommands.add_parser('compare-snapshots', help='compare two saved JSON checks or neighbor observations')
     compare.add_argument('before', type=Path)
@@ -647,6 +653,7 @@ def main():
             'wifi-survey': field_tools.wifi_survey, 'local-devices': field_tools.local_devices,
             'observe-neighbor': field_tools.observe_neighbor,
             'compare-dns': field_tools.compare_dns, 'lan-throughput': field_tools.throughput,
+            'wan-speed': field_tools.wan_speed,
             'compare-snapshots': field_tools.compare_snapshots,
         }
         if options.command in field_commands:

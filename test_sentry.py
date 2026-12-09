@@ -475,6 +475,55 @@ class ScheduleTest(unittest.TestCase):
 
 
 class LiveLoopbackTest(unittest.TestCase):
+    def test_speed_reports_download_and_acknowledged_upload_separately(self):
+        payload_size = 65536
+        requests = []
+
+        class Peer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'x' * payload_size)
+
+            def do_POST(self):
+                amount = int(self.headers['Content-Length'])
+                requests.append((self.path, self.headers['Content-Type'], len(self.rfile.read(amount))))
+                self.send_response(204 if self.path == '/upload' else 403)
+                self.end_headers()
+
+        server = self.enterContext(http.server.ThreadingHTTPServer(('127.0.0.1', 0), Peer))
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / 'test.toml'
+            profile.write_text(f'[speed]\nurl="{base}/download"\nbytes={payload_size}\nmin_mbps=0.01\n'
+                               f'upload_url="{base}/upload"\nupload_bytes={payload_size}\n'
+                               f'[[endpoints]]\nname="peer"\nrole="service"\nurl="{base}/"\n', encoding='utf-8')
+            settings = config.load(profile)['speed']
+        reading = probes.measure_speed(settings, None)
+        self.assertEqual((reading['result'], reading['bytes']), ('pass', payload_size))
+        self.assertEqual(requests, [('/upload', 'application/octet-stream', payload_size)])
+        self.assertEqual((reading['upload']['result'], reading['upload']['http_status'], reading['upload']['bytes']),
+                         ('pass', 204, payload_size))
+        self.assertGreater(reading['upload']['mbps'], 0)
+
+        refused = probes.measure_speed({**settings, 'upload_url': base + '/refused'}, None)
+        self.assertEqual(refused['result'], 'pass')
+        self.assertEqual((refused['upload']['reason'], refused['upload']['http_status']), ('unexpected_status', 403))
+        self.assertNotIn('mbps', refused['upload'])
+
+        with patch('probes._http') as transfer:
+            refused_route = probes.measure_speed(settings, None, require_routed=True)
+        transfer.assert_not_called()
+        self.assertEqual(refused_route['reason'], 'routed_path_required')
+        self.assertEqual(refused_route['upload']['reason'], 'routed_path_required')
+
     def test_collector_and_api_with_disposable_service(self):
         class Demo(http.server.BaseHTTPRequestHandler):
             code = 200

@@ -69,8 +69,9 @@ def _bind(sock, interface):
 
 
 def _http(url, address, interface, timeout, expected_body=None, expected_status=200, speed_bytes=None,
-          stages=None):
+          stages=None, upload_bytes=None):
     target = urlsplit(url)
+    body = os.urandom(upload_bytes) if upload_bytes is not None else None
     started = time.monotonic()
     received = 0
     https = target.scheme == 'https'
@@ -107,11 +108,22 @@ def _http(url, address, interface, timeout, expected_body=None, expected_status=
             path = target.path or '/'
             if target.query:
                 path += '?' + target.query
-            connection.request('GET', path, headers={'Accept-Encoding': 'identity'})
+            headers = {'Accept-Encoding': 'identity'}
+            if body is not None:
+                headers['Content-Type'] = 'application/octet-stream'
+            connection.request('POST' if body is not None else 'GET', path, body=body, headers=headers)
             with connection.getresponse() as response:
                 latency = round((time.monotonic() - started) * 1000, 2)
-                if response.status != expected_status:
+                accepted = 200 <= response.status < 300 if body is not None else response.status == expected_status
+                if not accepted:
                     return result('fail', 'unexpected_status', latency, http_status=response.status)
+                if body is not None:
+                    elapsed = time.monotonic() - started
+                    if elapsed >= timeout:
+                        return result('unavailable', 'speed_timeout', complete=False)
+                    return result('pass', latency_ms=latency, http_status=response.status, bytes=len(body),
+                                  complete=True, elapsed_s=round(elapsed, 3),
+                                  mbps=round(len(body) * 8 / elapsed / 1_000_000, 2))
                 if speed_bytes is not None:
                     while received < speed_bytes:
                         chunk = response.read1(min(65536, speed_bytes - received))
@@ -135,7 +147,7 @@ def _http(url, address, interface, timeout, expected_body=None, expected_status=
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
             elapsed = time.monotonic() - started
             if isinstance(exc, TimeoutError) or elapsed >= timeout:
-                if speed_bytes is not None:
+                if speed_bytes is not None or body is not None:
                     return _speed_timeout(received, elapsed)
                 return result('fail', 'timeout')
             if isinstance(exc, ConnectionRefusedError):
@@ -200,12 +212,12 @@ def check(endpoint, interface, timeout, resolver=None, routes=None, require_upst
     return {**reading, **destination}
 
 
-def measure_speed(settings, interface, resolver=None, routes=None, require_upstream=False):
-    host = urlsplit(settings['url']).hostname
-    destination = {'destination': display_destination(settings['url'])}
+def _measure_transfer(url, size, timeout, interface, resolver, routes, require_upstream, require_routed, *, upload=False):
+    host = urlsplit(url).hostname
+    destination = {'destination': display_destination(url)}
     started = time.monotonic()
     try:
-        address = resolver.resolve(host, settings['timeout_s']) if resolver else host
+        address = resolver.resolve(host, timeout) if resolver else host
     except DNSError as exc:
         return result('unavailable', str(exc), **destination)
     try:
@@ -215,14 +227,25 @@ def measure_speed(settings, interface, resolver=None, routes=None, require_upstr
     route, blocked = _route_context(routes, address, require_upstream)
     if blocked:
         return {**blocked, **destination}
-    remaining = settings['timeout_s'] - (time.monotonic() - started)
+    if require_routed and (not route or not route.get('next_hop')):
+        return result('unavailable', 'routed_path_required', route=route, **destination)
+    remaining = timeout - (time.monotonic() - started)
     if remaining <= 0:
         return result('unavailable', 'dns_timeout', route=route, **destination)
-    reading = {**_http(settings['url'], address, interface, remaining, speed_bytes=settings['bytes']), **destination}
+    transfer = {'upload_bytes' if upload else 'speed_bytes': size}
+    reading = {**_http(url, address, interface, remaining, **transfer), **destination}
     if route:
         reading['route'] = route
-    if 'mbps' in reading and reading['mbps'] < settings['min_mbps']:
-        return {**reading, 'result': 'fail', 'reason': 'below_speed_threshold'}
     if reading['result'] != 'pass':
-        return {**reading, 'result': 'unavailable'}
+        reading['result'] = 'unavailable'
+    return reading
+
+
+def measure_speed(settings, interface, resolver=None, routes=None, require_upstream=False, *, require_routed=False):
+    path = (settings['timeout_s'], interface, resolver, routes, require_upstream, require_routed)
+    reading = _measure_transfer(settings['url'], settings['bytes'], *path)
+    if 'mbps' in reading and reading['mbps'] < settings['min_mbps']:
+        reading.update(result='fail', reason='below_speed_threshold')
+    if settings.get('upload_url'):
+        reading['upload'] = _measure_transfer(settings['upload_url'], settings['upload_bytes'], *path, upload=True)
     return reading

@@ -172,9 +172,17 @@ def load(path, overrides=None):
     if speed is not None:
         if not isinstance(speed, dict) or set(speed) - {
             'url', 'bytes', 'timeout_s', 'min_mbps', 'cooldown_s', 'confirmations', 'max_tests_per_day', 'automatic',
+            'upload_url', 'upload_bytes',
         }:
             raise ValueError('Invalid speed settings')
         _validate_url(speed.get('url'), dns_server)
+        upload = {}
+        if 'upload_url' in speed:
+            _validate_url(speed['upload_url'], dns_server)
+            upload = {'upload_url': speed['upload_url'],
+                      'upload_bytes': _number(speed, 'upload_bytes', 1024**2, 64 * 1024, 4 * 1024**2, (int,))}
+        elif 'upload_bytes' in speed:
+            raise ValueError('speed.upload_bytes requires an upload URL')
         if type(speed.get('automatic', True)) is not bool:
             raise ValueError('speed.automatic must be true or false')
         speed = {
@@ -185,6 +193,7 @@ def load(path, overrides=None):
             'max_tests_per_day': _number(speed, 'max_tests_per_day', 12, 1, 48, (int,)),
             'confirmations': _number(speed, 'confirmations', 2, 2, 10, (int,)),
             'automatic': speed.get('automatic', True),
+            **upload,
         }
     if (raw.get('hourly_speed') or raw.get('baseline_speed')) and speed is None:
         raise ValueError('Scheduled speed measurements require a speed peer')
@@ -193,6 +202,8 @@ def load(path, overrides=None):
                          for endpoint in endpoints]
     measurement_setup = {'interface': interface, 'endpoints': sorted(passive_endpoints, key=lambda endpoint: endpoint['name']),
                          'speed': {'url': speed['url'], 'bytes': speed['bytes']} if speed else None}
+    if speed and 'upload_url' in speed:
+        measurement_setup['speed'].update(upload_url=speed['upload_url'], upload_bytes=speed['upload_bytes'])
     if dns_server:
         measurement_setup['dns_server'] = dns_server
     configuration_id = hashlib.sha256(json.dumps(measurement_setup, sort_keys=True).encode()).hexdigest()

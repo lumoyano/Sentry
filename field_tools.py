@@ -66,6 +66,28 @@ def local_devices(interface):
                    devices=telemetry.neighbors(interface) if carrier['result'] == 'pass' else [])
 
 
+def wan_speed(interface, download_url, upload_url, dns_server=None):
+    network_check._interface_files(interface)
+    if dns_server is not None and not network_check._ipv4(dns_server):
+        raise ValueError('The DNS server must be an IPv4 address')
+    for url in (download_url, upload_url):
+        config._validate_url(url, dns_server, require_dns=False)
+    carrier = probes.carrier(interface)
+    if carrier['result'] != 'pass':
+        return _report('wan_speed', interface, carrier=carrier, reason='carrier_not_ready')
+    if dns_server is None:
+        servers, _lease = network_check._network_manager(interface)
+        dns_server = next(iter(servers), None)
+    for url in (download_url, upload_url):
+        config._validate_url(url, dns_server)
+    settings = {'url': download_url, 'bytes': 2 * 1024**2, 'upload_url': upload_url,
+                'upload_bytes': 1024**2, 'timeout_s': 8, 'min_mbps': 0}
+    download = probes.measure_speed(settings, interface, Resolver(dns_server, interface),
+                                    telemetry.RouteInspector(interface), require_routed=True)
+    upload = download.pop('upload')
+    return _report('wan_speed', interface, carrier=carrier, download=download, upload=upload)
+
+
 def observe_neighbor(interface, target):
     network_check._interface_files(interface)
     address = str(ipaddress.IPv4Address(target))
