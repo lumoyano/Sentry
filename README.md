@@ -10,6 +10,8 @@ For the native desktop administrator, including target and schedule editors, col
 
 For a ready-to-import Grafana dashboard with network health charts and incident details, see [Dashboard setup](docs/ADMIN.md#import-the-network-health-dashboard).
 
+For the supported Pi setup and manual checks before release, see [Release acceptance](docs/RELEASE.md).
+
 For on-demand checks of a jack, route, or application from a chosen interface, see [Network Check](docs/NETWORK_CHECK.md). It also includes an opt-in path trace. See the [feature review backlog](docs/FEATURE_BACKLOG.md) for deferred ideas.
 
 ## What runs
@@ -24,7 +26,7 @@ Sentry only contacts configured targets. A speed test can trigger after three co
 
 The default is two consecutive failed checks to open an incident and two passes to close it. Low speed requires two separate below-threshold measurements. Failed, skipped, and unavailable checks have distinct states. Reports use the first observation in each confirmed transition and capture the other targets alongside the confirming evidence, even after raw history expires. The reported window can include gaps. Coverage is marked incomplete when an open incident crosses a collector restart or missed observations. Speed incidents use periodic measurements and display the time of the accompanying endpoint checks. Earlier stored reports remain available in their original format.
 
-## Set up on the Pi
+## Run the collector on a bench
 
 1. Copy `config.example.toml` to `config.toml`. Replace the example IPv4 addresses and configure only the targets you have set up. Set `interface` to the verified Ethernet interface. Confirm gateway ping stays reliable when the bench is healthy. Leave `uplink` unconfigured until there is a verified target on the other side of the router's WAN.
 2. On the spare PC, put `ok` in a disposable `health.txt` file. From its directory run `python -m http.server 8081 --bind <spare-pc-ethernet-ip>` with the actual address. For a second service or speed peer, use a separate process on `8082`. If testing speed, put a `speed.bin` file of exactly the configured byte count in the second process's directory and enable `[speed]` in the config. Keep the speed peer running during an outage of the first service.
@@ -41,7 +43,7 @@ The collector is the only writer. Keep `config.toml` and `.state/` private and u
 
 | Path | Shows |
 | --- | --- |
-| `/v1/status` | `normal`, `flag`, or `stale`, the latest round and speed measurement, and gateway, uplink, and service results. At the default cadence, data becomes stale after 15 seconds. |
+| `/v1/status` | `normal`, `flag`, `standby`, or `stale`, the latest round and speed measurement, and gateway, uplink, and service results. Data becomes stale after three configured intervals, or 90 seconds at the default cadence. |
 | `/v1/connections` | Connection identity and freshness for all served profiles. Use `?profile=<interface>` on other routes to select a profile. |
 | `/v1/paths` | Each configured target’s status and route on every profile that monitors it. |
 | `/v1/neighbors` | Passive IPv4 neighbors already recorded by the kernel. |
