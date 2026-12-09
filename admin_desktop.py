@@ -71,6 +71,10 @@ def _shown(value):
     return '—' if value is None or value == '' else str(value)
 
 
+def _portable_page(before):
+    return 'portable' if before is None else 'portable?' + urlencode({'before': before})
+
+
 def _collector_state(connection, profile=None):
     if profile:
         if profile['role'] in ('admin', 'portable'):
@@ -540,6 +544,8 @@ class Desktop:
         if self.busy:
             return
         page, selected = self.page, self.profile
+        if page == 'Portable sessions':
+            self.portable_snapshot = None
         self.title.configure(text=page)
         for item in (*self.content.winfo_children(), *self.actions.winfo_children()):
             item.destroy()
@@ -564,8 +570,7 @@ class Desktop:
         if client.token and page == 'Dashboard data':
             data['dashboard'] = client.admin('dashboard')
         if page == 'Portable sessions' and (workspace or {}).get('operating'):
-            suffix = '?' + urlencode({'before': portable_before}) if portable_before is not None else ''
-            data['portable'] = client.admin('portable' + suffix)
+            data['portable'] = client.admin(_portable_page(portable_before))
         return connections, workspace, key, data
 
     def display(self, page, selected, result, message):
@@ -1149,12 +1154,12 @@ class Desktop:
 
     def poll_portable(self):
         self.root.after(2000, self.poll_portable)
-        if (self.page != 'Portable sessions' or not self.token or self.portable_before is not None
-                or self.portable_snapshot is None):
+        if self.page != 'Portable sessions' or not self.token or self.portable_snapshot is None:
             return
+        before = self.portable_before
 
         def show(data):
-            if (self.page != 'Portable sessions' or not self.token or self.portable_before is not None
+            if (self.page != 'Portable sessions' or not self.token or self.portable_before != before
                     or self.portable_snapshot is None or data == self.portable_snapshot):
                 return
             selected = self.portable_selected()
@@ -1164,7 +1169,7 @@ class Desktop:
                 widget.destroy()
             self.portable_view(None, None, {'portable': data}, selected_id=identifier)
 
-        self.submit(lambda client: client.admin('portable'), show, quiet=True)
+        self.submit(lambda client: client.admin(_portable_page(before)), show, quiet=True)
 
     def portable_view(self, _connections, _profile, data, *, selected_id=None):
         self.portable_snapshot = session_data = data.get('portable')
@@ -1176,11 +1181,32 @@ class Desktop:
         pane.grid(sticky='nsew')
         interface = session_data['interface']
         connected, running = session_data['connected'], session_data['running']
-        if interface:
-            label = f'{interface} · ' + ('Assessing' if running else 'Connected' if connected else 'Waiting for test link')
+        current_id = session_data['current_id']
+        current = next((record for record in records if record['id'] == current_id), None)
+        if current_id is not None:
+            state = (current['stage'] if running else current['state']) if current else (
+                'assessing' if running else 'connected')
+            label = f'#{current_id} · {interface} · {_event_label(state)}'
+        elif running:
+            label = 'Finishing interrupted assessment'
+        elif interface:
+            label = f'{interface} · Waiting for test link'
         else:
             label = 'Assign an interface to Portable under Monitoring → Connections.'
-        ttk.Label(pane, text=session_data['error'] or label).pack(anchor='w', pady=(0, 6))
+        controls = ttk.LabelFrame(pane, text='Current assessment', padding=(7, 4))
+        controls.pack(fill='x', pady=(0, 6))
+        ttk.Label(controls, text=label, wraplength=_pixels(controls, 335)).grid(row=0, columnspan=2, sticky='w')
+        if session_data['error']:
+            ttk.Label(controls, text=session_data['error'], wraplength=_pixels(controls, 335)).grid(row=1, columnspan=2, sticky='w')
+        stop = ttk.Button(controls, text='Stop', command=lambda: self.action('', 'portable-stop'))
+        stop.grid(row=2, column=0, sticky='w', padx=(0, 6), pady=(4, 0))
+        stop.state(['!disabled' if running and current_id is not None else 'disabled'])
+        bash = ttk.Button(controls, text='Run Bash file',
+                          command=lambda: self.action('', 'portable-script', id=current_id))
+        bash.grid(row=2, column=1, sticky='w', pady=(4, 0))
+        can_run_script = current_id is not None and connected and not running and session_data['can_run_script']
+        bash.state(['!disabled' if can_run_script else 'disabled'])
+        ttk.Label(pane, text='Session history', font='TkHeadingFont').pack(anchor='w', pady=(0, 3))
 
         def open_session(index):
             identifier = records[index]['id']
@@ -1191,23 +1217,32 @@ class Desktop:
         def cells(record):
             link = (record.get('facts') or {}).get('link', {})
             state = record['stage'] if record['state'] == 'running' else record['state']
-            return (record['started_at'], record['interface'], state.replace('_', ' ').title(),
+            reason = record.get('reason')
+            abort_labels = {'carrier_down': 'Test link lost', 'test_link_down': 'Test link lost',
+                            'carrier_unavailable': 'Test link unavailable', 'operator_stopped': 'Stopped by operator',
+                            'mode_changed': 'Interface role changed', 'service_stopped': 'Sentry service stopped',
+                            'service_restart': 'Sentry service restarted'}
+            if record['state'] == 'aborted' and reason:
+                reason = abort_labels.get(reason, _event_label(reason))
+            elif record['state'] != 'failed':
+                reason = None
+            return (f"#{record['id']}", _event_label(state), reason, record['started_at'], record['interface'],
                     ', '.join(link.get('addresses', [])), link.get('gateway_ipv4'), record['check_count'])
 
         initial = next((index for index, record in enumerate(records) if record['id'] == selected_id), 0)
-        self.portable_selected = self.table(('Started (UTC)', 'Interface', 'Progress', 'IPv4 / subnet', 'Gateway', 'Checks'),
+        self.portable_selected = self.table(('Session', 'Progress', 'Reason', 'Started (UTC)', 'Interface',
+                                             'IPv4 / subnet', 'Gateway', 'Checks'),
                                             [cells(record) for record in records], parent=pane, open_row=open_session,
                                             initial=initial)
 
         def page(before):
+            if self.busy:
+                return
             self.portable_before = before
             self.refresh()
 
         self.tool('Run again', lambda: self.action('', 'portable-run'), connected and not running)
         self.tool('Run with targets', lambda: self.action('', 'portable-run', include_targets=True), connected and not running)
-        self.tool('Stop', lambda: self.action('', 'portable-stop'), running)
-        self.tool('Run Bash file', lambda: self.action('', 'portable-script', id=session_data['current_id']),
-                  session_data['can_run_script'] and connected and not running)
         if self.portable_before is not None:
             self.tool('Latest', lambda: page(None))
         if session_data['before'] is not None:
