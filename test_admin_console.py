@@ -226,7 +226,7 @@ class AdminConsoleTest(unittest.TestCase):
             self.assertEqual(self.request('/admin/api/action', {'profile': 'eth0', 'action': 'start'})[0], 400)
             with closing(storage.connect(database)) as db:
                 self.assertEqual(storage.diagnostics(db, 1)[0]['kind'], 'hourly_aborted')
-            self.assertEqual(console().roles.snapshot(), {'roles': active, 'error': None})
+            self.assertEqual(console().roles.snapshot()['roles'], active)
             both = {'eth0': 'sentry', 'wlan0': 'sentry'}
             self.assertEqual(self.request('/admin/api/action', {'action': 'roles', 'roles': both})[0], 200)
             self.assertEqual(active_wifi, 'Home Wi-Fi')

@@ -38,7 +38,7 @@ class Client:
         return raw if text else json.loads(raw)
 
     def admin(self, name, body=None):
-        changing_roles = name == 'action' and body and body.get('action') == 'roles'
+        changing_roles = name == 'action' and body and body.get('action') in ('roles', 'setup-exit')
         return self.request('/admin/api/' + name, body, timeout=310 if changing_roles else 6)
 
     def document(self, name):

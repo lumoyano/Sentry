@@ -321,6 +321,18 @@ class Console:
         key, action = body.get('profile'), body.get('action')
         if action == 'reset-configuration':
             return self.reset_configuration(body)
+        if self.roles and action in ('setup-arm', 'setup-cancel'):
+            armed = action == 'setup-arm'
+            self.roles.arm_setup(armed)
+            return {'message': (f'Setup Mode is scheduled. After reboot, join {self.roles.hotspot_ssid}.'
+                                if armed else 'Setup Mode request cancelled.')}
+        if action == 'setup-exit' and self.roles:
+            try:
+                self.roles.exit_setup()
+            finally:
+                if self.portable:
+                    self.portable.select(self._portable_interface(self.roles.roles) if self.roles.applied else None)
+            return {'message': 'Exited Setup Mode. Saved interface roles are active.'}
         if action == 'roles' and self.roles:
             roles = validate_roles(body.get('roles'))
             current = self._portable_interface(self.roles.roles)
@@ -332,7 +344,8 @@ class Console:
             finally:
                 if self.portable:
                     self.portable.select(self._portable_interface(self.roles.roles) if self.roles.applied else None)
-            return {'message': 'Interface roles saved.'}
+            return {'message': ('Saved interface roles for after Setup Mode.' if self.roles.setup and self.roles.setup.active
+                                else 'Interface roles saved.')}
         if action in ('portable-run', 'portable-stop', 'portable-script') and self.portable:
             return self.portable.action(action, body)
         if key not in self.profiles:

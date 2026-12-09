@@ -333,7 +333,7 @@ def _announcement_sockets(resources, address):
     return listener, reply
 
 
-def announce(addresses, name, user, ssh_port, api_port):
+def announce(addresses, name, user, ssh_port, api_port, *, active=lambda: True):
     if not USER.fullmatch(user) or not 1 <= len(name) <= 64 or not name.isprintable():
         raise ValueError('Use a printable device name and a valid SSH username')
     answer = {'name': name, 'user': user, 'ssh_port': _port(ssh_port), 'api_port': _port(api_port)}
@@ -341,7 +341,7 @@ def announce(addresses, name, user, ssh_port, api_port):
     next_reply = {}
     with selectors.DefaultSelector() as pending:
         try:
-            while True:
+            while active():
                 current = {ipaddress.IPv4Interface(cidr) for cidr in addresses() if '/' in cidr}
                 for address in sockets.keys() - current:
                     resources, listener = sockets.pop(address)
@@ -363,7 +363,7 @@ def announce(addresses, name, user, ssh_port, api_port):
                         try:
                             message, sender = key.fileobj.recvfrom(MAX_MESSAGE + 1)
                             nonce = message.removeprefix(MAGIC)
-                            if (time.monotonic() < next_reply.get(address, 0) or not message.startswith(MAGIC)
+                            if (not active() or time.monotonic() < next_reply.get(address, 0) or not message.startswith(MAGIC)
                                     or not re.fullmatch(rb'[a-f0-9]{32}', nonce)
                                     or ipaddress.IPv4Address(sender[0]) not in address.network):
                                 continue

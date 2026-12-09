@@ -8,6 +8,7 @@ import signal
 import socket
 import sqlite3
 import tempfile
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -920,6 +921,13 @@ def main():
                 if console:
                     signal.signal(signal.SIGTERM, _stop)
                     console.start_dashboard(handler)
+                    if console.roles and console.roles.setup_applied:
+                        threading.Thread(
+                            target=admin_connection.announce,
+                            args=(lambda: telemetry.interface_ipv4_prefixes('wlan0'), socket.gethostname(),
+                                  getpass.getuser(), 22, server.server_port),
+                            kwargs={'active': lambda: console.roles.setup_applied}, daemon=True,
+                            name='setup-wifi-discovery').start()
                 try:
                     print(f'API listening at http://127.0.0.1:{server.server_port}/v1/status', flush=True)
                     server.serve_forever()
