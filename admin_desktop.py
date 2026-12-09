@@ -41,6 +41,53 @@ def _shown(value):
     return '—' if value is None or value == '' else str(value)
 
 
+_EVENT_TERMS = {'ip': 'IP', 'ipv4': 'IPv4', 'http': 'HTTP', 'https': 'HTTPS', 'dns': 'DNS', 'tcp': 'TCP',
+                'icmp': 'ICMP', 'tls': 'TLS', 'id': 'ID', 'mac': 'MAC', 'ssid': 'SSID', 'bssid': 'BSSID',
+                'lldp': 'LLDP', 'pvid': 'PVID', 'wifi': 'Wi-Fi', 'rx': 'RX', 'tx': 'TX'}
+_EVENT_UNITS = {'ms': 'ms', 's': 's', 'mbps': 'Mbps', 'dbm': 'dBm', 'mhz': 'MHz', 'pct': '%'}
+_EVENT_STATES = {'result', 'reason', 'state', 'status', 'kind', 'coverage', 'closure_reason',
+                 'speed_skip_reason', 'capture_state', 'medium', 'direction'}
+
+
+def _event_label(key):
+    words = key.split('_')
+    unit = _EVENT_UNITS.get(words[-1]) if len(words) > 1 else None
+    if unit:
+        words.pop()
+    label = ' '.join(_EVENT_TERMS.get(word, word) for word in words)
+    return label[:1].upper() + label[1:] + (f' ({unit})' if unit else '')
+
+
+def _event_value(key, value):
+    if value is None:
+        return 'Not recorded'
+    if isinstance(value, bool):
+        return 'Yes' if value else 'No'
+    if isinstance(value, str):
+        if not value:
+            return '(empty)'
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z', value):
+            return value[:-1].replace('T', ' ') + ' UTC'
+        if key in _EVENT_STATES:
+            return _event_label(value)
+    return str(value)
+
+
+def _event_rows(record, depth=0):
+    if isinstance(record, dict):
+        items = record.items()
+    else:
+        items = ((f'Item {index}', value) for index, value in enumerate(record, 1))
+    for key, value in items:
+        label = _event_label(key)
+        group = isinstance(value, (dict, list))
+        if group:
+            yield depth, label, '' if value else ('No items' if isinstance(value, list) else 'No fields'), bool(value)
+            yield from _event_rows(value, depth + 1)
+        else:
+            yield depth, label, _event_value(key, value), False
+
+
 def _show_guide(view, markdown):
     default = font.nametofont('TkDefaultFont')
     view.tag_configure('heading', font='TkHeadingFont', spacing1=9, spacing3=4)
@@ -483,6 +530,7 @@ class Desktop:
     def show_event(self, title, record, profile=None):
         payload = {'profile': profile, 'data': record} if profile else record
         encoded = json.dumps(payload, indent=2, ensure_ascii=False)
+        rows = list(_event_rows(payload))
         window = tk.Toplevel(self.root)
         window.title(title)
         window.transient(self.root)
@@ -490,21 +538,56 @@ class Desktop:
         window.minsize(440, 250)
         window.columnconfigure(0, weight=1)
         window.rowconfigure(0, weight=1)
-        view = tk.Text(window, wrap='none', font='TkFixedFont', padx=8, pady=6)
-        vertical = ttk.Scrollbar(window, command=view.yview)
-        horizontal = ttk.Scrollbar(window, orient='horizontal', command=view.xview)
-        view.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
+        book = ttk.Notebook(window)
+        book.grid(sticky='nsew', padx=8, pady=(8, 0))
+
+        def tab(name):
+            frame = ttk.Frame(book)
+            frame.columnconfigure(0, weight=1)
+            frame.rowconfigure(0, weight=1)
+            book.add(frame, text=name)
+            return frame
+
+        def scroll(frame, widget):
+            vertical = ttk.Scrollbar(frame, command=widget.yview)
+            horizontal = ttk.Scrollbar(frame, orient='horizontal', command=widget.xview)
+            widget.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
+            widget.grid(sticky='nsew')
+            vertical.grid(row=0, column=1, sticky='ns')
+            horizontal.grid(row=1, column=0, sticky='ew')
+
+        readable = tab('Readable')
+        tree = ttk.Treeview(readable, columns=('value',), show=('tree', 'headings'), selectmode='browse')
+        tree.heading('#0', text='Field', anchor='w')
+        tree.heading('value', text='Value', anchor='w')
+        tree.column('#0', width=250, minwidth=145, stretch=False)
+        metrics = font.nametofont('TkDefaultFont')
+        width = max((metrics.measure(value) for _depth, _label, value, _group in rows), default=0)
+        tree.column('value', width=max(410, width + 20), minwidth=140, stretch=True)
+        parents = ['']
+        for depth, label, value, group in rows:
+            item = tree.insert(parents[depth], 'end', text=label, values=(value,), open=group and depth < 2)
+            if group:
+                parents[depth + 1:] = [item]
+        scroll(readable, tree)
+
+        raw = tab('JSON')
+        view = tk.Text(raw, wrap='none', font='TkFixedFont', padx=8, pady=6)
         view.insert('1.0', encoded)
         view.configure(state='disabled')
-        view.grid(sticky='nsew', padx=(8, 0), pady=(8, 0))
-        vertical.grid(row=0, column=1, sticky='ns', padx=(0, 8), pady=(8, 0))
-        horizontal.grid(row=1, column=0, sticky='ew', padx=(8, 0))
+        scroll(raw, view)
         buttons = ttk.Frame(window, padding=8)
-        buttons.grid(row=2, columnspan=2, sticky='ew')
+        buttons.grid(row=1, sticky='ew')
         ttk.Button(buttons, text='Close', command=window.destroy).pack(side='right')
         ttk.Button(buttons, text='Copy JSON', command=lambda: self.copy(encoded, 'Event JSON copied')).pack(side='right', padx=6)
+
+        def copy_readable():
+            lines = [f"{'  ' * depth}{label}" + (f' — {value}' if value else '') for depth, label, value, _group in rows]
+            self.copy('\n'.join(lines), 'Readable event data copied')
+
+        ttk.Button(buttons, text='Copy readable text', command=copy_readable).pack(side='right')
         window.bind('<Escape>', lambda _event: window.destroy())
-        view.focus_set()
+        tree.focus_set()
 
     def connections(self, connections, _profile, _data):
         records = list(connections.items())
