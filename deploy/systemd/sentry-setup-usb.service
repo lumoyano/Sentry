@@ -1,0 +1,19 @@
+[Unit]
+Description=Check for the Sentry Setup Mode USB key
+After=systemd-udev-trigger.service local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RuntimeDirectory=sentry-setup
+RuntimeDirectoryMode=0755
+ExecStart=/usr/local/libexec/sentry-setup-usb
+RemainAfterExit=yes
+TimeoutStartSec=15
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/sentry-setup
+
+[Install]
+WantedBy=multi-user.target

@@ -135,6 +135,19 @@ From the Pi's local console or an Ethernet SSH session, create a password-protec
 
 Keep SSH enabled on the Pi. For direct Ethernet, enable IPv4 link-local addressing on the normal wired NetworkManager profile with `nmcli connection modify "<wired profile>" ipv4.link-local enabled` and reconnect the interface. This supplements DHCP for normal network use. Plug the Pi directly into the laptop, leave the laptop's wired adapter on automatic addressing, and connect to the Pi's link-local IPv4 address (169.254.x.x). At release setup, run `sh deploy/install-discovery.sh wlan0 eth0` from the release directory to install and enable discovery on both interfaces. Pass only `wlan0` to offer discovery on Wi-Fi alone. Confirm direct Ethernet access before relying on it to switch Wi-Fi roles.
 
+### Enable the Setup Mode USB trigger
+
+The existing NetworkManager hotspot connection must be named **Sentry Management** and use WPA-PSK or WPA3-SAE. Its broadcast SSID comes from the profile. Keep the network name and password with your Setup Mode USB stick.
+
+From the reviewed release on the Pi, install the boot helper once as an administrator. Leave the Setup Mode stick unplugged during setup.
+
+~~~sh
+sudo apt install mtools
+sudo sh deploy/install-setup-usb.sh
+~~~
+
+The helper checks the labelled FAT USB volume for the marker during Pi boot. It reads the marker with `mtools` and writes a boot result under `/run/sentry-setup`. The scheduled Admin action works with the managed hotspot even when this optional USB helper has not been installed. [Use Setup Mode](ADMIN.md#setup-mode).
+
 ### Enable operating roles at boot
 
 Enable user lingering for the Pi account. Confirm that account can activate and deactivate the hotspot through NetworkManager from a noninteractive session. Install the updated units, run `systemctl --user daemon-reload`, and disable independent collector starts with `systemctl --user disable sentry@wifi.service sentry@home-ethernet.service`. Enable `sentry-api.service` for boot. The API service starts the collectors selected by the saved roles, with Ethernet monitoring and Wi-Fi hosting management on first boot.

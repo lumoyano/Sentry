@@ -1,1 +1,3 @@
 deploy/install-discovery.sh text eol=lf
+deploy/install-setup-usb.sh text eol=lf
+deploy/sentry-setup-usb text eol=lf

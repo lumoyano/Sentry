@@ -22,7 +22,8 @@ from weakref import WeakKeyDictionary
 from admin_client import Client
 from config import CHECK_SWITCHES
 from admin_connection import SignInRequired, Tunnel, UnknownHost, discover
-from interface_roles import ROLES, validate_roles
+from interface_roles import HOTSPOT, ROLES, validate_roles
+from setup_mode import USB_LABEL, USB_MARKER
 from target_details import destination_text, display_destination, evidence_path, route_text
 
 
@@ -1041,14 +1042,80 @@ class Desktop:
             ttk.Label(self.content, text='Mode and interface roles require the supervised Pi.').grid(sticky='nw')
             return
         roles = operating['roles']
+        saved = operating.get('saved_roles', roles)
+        setup = operating.get('setup') or {}
+        active = setup.get('active', False)
         mode = 'Portable' if 'portable' in roles.values() else 'Sentry'
+        if active:
+            mode = 'Setup Mode active' if setup.get('hotspot_active') else 'Setup Mode requested · Wi-Fi unavailable'
         pane = ttk.Frame(self.content)
         pane.grid(sticky='nsew')
         ttk.Label(pane, text=f'Current mode · {mode}', font='TkHeadingFont').pack(anchor='w', pady=(0, 6))
-        self.table(('Interface', 'Role'), [(key, role.title()) for key, role in roles.items()], parent=pane)
-        self.tool('Change mode or interface roles…', lambda: self.edit_roles(roles))
+        if active:
+            ssid = setup.get('ssid') or HOTSPOT
+            ttk.Label(pane, text=f'Join {ssid} for Admin access. Saved roles apply when you exit.',
+                      wraplength=_pixels(pane, 440)).pack(anchor='w', pady=(0, 6))
+            self.table(('Interface', 'Current role', 'Role after Setup Mode'),
+                       [(key, role.title(), saved[key].title()) for key, role in roles.items()], parent=pane)
+            self.tool('Edit roles for after Setup Mode…', lambda: self.edit_roles(saved))
+            self.tool('Exit Setup Mode…', lambda: self.confirm_setup_exit(saved))
+        else:
+            self.table(('Interface', 'Role'), [(key, role.title()) for key, role in roles.items()], parent=pane)
+            self.tool('Change mode or interface roles…', lambda: self.edit_roles(roles))
+            if setup.get('available'):
+                if setup.get('armed'):
+                    ssid = setup.get('ssid')
+                    message = 'Setup Mode is scheduled for the next Pi boot.'
+                    if ssid:
+                        message += f' Wi-Fi network · {ssid}'
+                    ttk.Label(pane, text=message).pack(anchor='w')
+                    self.tool('Cancel scheduled Setup Mode', lambda: self.action('', 'setup-cancel'))
+                else:
+                    self.tool('Start next boot in Setup Mode', lambda: self.action('', 'setup-arm'))
+        if setup.get('available'):
+            self.tool('Prepare Setup Mode USB…', lambda: self.prepare_setup_usb(setup.get('usb_enabled')))
         if operating['error']:
             self.status.set(operating['error'])
+
+    def confirm_setup_exit(self, roles):
+        message = ('Remove the Setup Mode USB stick if one is plugged into the Pi. '
+                   f"Ethernet will switch to {roles['eth0'].title()} and Wi-Fi to {roles['wlan0'].title()}.")
+        if roles['wlan0'] != 'admin':
+            message += f' The {HOTSPOT} hotspot will close and this connection may drop.'
+        if messagebox.askyesno('Exit Setup Mode?', message, parent=self.root, default=messagebox.NO):
+            self.action('', 'setup-exit')
+
+    def prepare_setup_usb(self, usb_enabled):
+        message = (f'Use a FAT32 USB stick labelled {USB_LABEL}. Choose the top level of that drive to save '
+                   f'{USB_MARKER}. Insert the stick into the powered-off Pi before starting it.')
+        if not usb_enabled:
+            message += ' The Pi boot helper must be installed before it can recognize the stick.'
+        if not messagebox.askokcancel('Prepare Setup Mode USB', message, parent=self.root):
+            return
+        if not (directory := filedialog.askdirectory(title='Select the root of the Setup Mode USB drive', parent=self.root)):
+            return
+        drive = Path(directory)
+        if os.name == 'nt':
+            label = ctypes.create_unicode_buffer(261)
+            filesystem = ctypes.create_unicode_buffer(32)
+            if (drive != Path(drive.anchor) or
+                    not ctypes.windll.kernel32.GetVolumeInformationW(
+                        drive.anchor, label, len(label), None, None, None, filesystem, len(filesystem))
+                    or label.value.upper() != USB_LABEL or filesystem.value not in ('FAT', 'FAT32')):
+                messagebox.showerror('Choose the Setup Mode USB', f'Select the root of the FAT32 drive labelled {USB_LABEL}.',
+                                     parent=self.root)
+                return
+        try:
+            with (drive / USB_MARKER).open('x', encoding='ascii') as file:
+                file.write('SENTRY SETUP MODE\n')
+        except FileExistsError:
+            if not (drive / USB_MARKER).is_file():
+                self.status.set(f'{USB_MARKER} is already in use. Choose a different USB drive.')
+                return
+        except OSError as error:
+            self.status.set(f'Could not prepare the Setup Mode USB. {error}')
+            return
+        self.status.set('Setup Mode USB is ready. Eject it before removing it from this PC.')
 
     def edit_roles(self, roles):
         editor = Editor(self, 'Interface roles')
@@ -1525,9 +1592,12 @@ class Desktop:
         def done(result):
             if action in ('start', 'restart'):
                 self.pending.discard(key)
-            if action == 'roles':
+            operating = (self.workspace or {}).get('operating') or {}
+            setup = operating.get('setup') or {}
+            if action == 'setup-exit' or (action == 'roles' and not setup.get('active')):
+                applied = options.get('roles', operating.get('saved_roles', {}))
                 self.pending.difference_update(
-                    interface for interface, role in options['roles'].items()
+                    interface for interface, role in applied.items()
                     if role == 'sentry' and previous_roles.get(interface) in ('admin', 'portable'))
             affected = result.get('affected_profiles', ())
             self.pending.update(affected)

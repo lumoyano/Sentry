@@ -46,6 +46,15 @@ Hourly checks start on the hour for Wi‑Fi and at the half hour for Ethernet. A
 
 Click a table heading to sort and click again to reverse. Drag a heading onto another column to move it. The desktop remembers the column order separately for each table. The **Timezone** and **Timestamps** controls apply to all tables and readable record details, with UTC and Full as the defaults.
 
+### Setup Mode
+
+Setup Mode temporarily gives you a Wi-Fi path into Admin. Ethernet uses its Sentry profile. Wi-Fi collection pauses while it hosts the password-protected management network. Sentry retains the saved roles, settings, and history.
+
+- **Before moving the Pi:** Unlock Admin and go to **Configuration → Administration → Start next boot in Setup Mode**. Restart the Pi, then join the Wi-Fi network named in Admin. **Cancel scheduled Setup Mode** clears a pending request.
+- **If you cannot reach the Pi:** Power it down, insert a prepared Setup Mode USB stick, and power it back on. The stick needs the FAT32 label `SENTRYSETUP` and a file named `SENTRY-SETUP.TXT` in its top-level folder. **Prepare Setup Mode USB…** creates that file. You can also create it on another PC without Sentry. [Install the Pi USB boot helper](CONNECTIONS.md#enable-the-setup-mode-usb-trigger) before relying on the stick.
+- **Once connected:** Join the configured management SSID and use **Find my Pi**. You can also enter the Pi address shown as your PC's IPv4 gateway on that hotspot. Unlock with the usual admin token. To change what comes next, select **Edit roles for after Setup Mode…**.
+- **Return to monitoring:** Remove the USB stick, then choose **Exit Setup Mode…**. The dialog shows which roles will take effect and whether the hotspot will close. Setup Mode stays active across reboots until you exit it.
+
 ## 3. Run a portable assessment
 
 Assign the test interface to **Portable** and the other interface to **Admin** under **Configuration → Administration → Change mode or interface roles…**. Plug Ethernet into the test jack or join the test Wi-Fi using the Pi's configured client profile. Open **Operations → Portable sessions** over the admin connection. Each new link starts an assessment and records IPv4 prefixes, gateway, DNS, and available switch and port advertisements. Sentry waits briefly for IPv4 and records if it saw only a link-local address or no address.
