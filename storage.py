@@ -284,15 +284,16 @@ def has_diagnostic(db, kind, slot):
     return db.execute('SELECT 1 FROM diagnostics WHERE kind=? AND slot=?', (kind, slot)).fetchone() is not None
 
 
-def _interrupt_scheduled_diagnostics(db):
+def _interrupt_scheduled_diagnostics(db, *, include_hourly=True):
     # Keep slot IDs so resuming Sentry cannot repeat an interrupted scheduled transfer.
     payload = json.dumps({'speed': None, 'speed_skip_reason': 'collector_interrupted'})
     db.execute("UPDATE diagnostics SET completed_at=?,payload=? WHERE completed_at IS NULL "
-               "AND kind IN ('hourly','hourly_speed','daily_speed')", (time.time(), payload))
+               "AND (kind IN ('hourly_speed','daily_speed') OR (? AND kind='hourly'))",
+               (time.time(), payload, include_hourly))
 
 
 def abort_diagnostics(db):
-    _interrupt_scheduled_diagnostics(db)
+    _interrupt_scheduled_diagnostics(db, include_hourly=False)
     db.execute("UPDATE diagnostics SET kind=kind || '_aborted', slot=slot || ':' || id "
                "WHERE completed_at IS NULL AND kind NOT GLOB '*_aborted' AND kind NOT GLOB '*_interrupted'")
 

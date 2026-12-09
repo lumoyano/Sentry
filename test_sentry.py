@@ -264,6 +264,10 @@ class ScheduleTest(unittest.TestCase):
                 stored = storage.diagnostics(db, 1, speed_only=True)[0]
                 self.assertEqual(stored['measurements']['speed_skip_reason'], 'collector_interrupted')
                 self.assertIsNone(monitor.profile_status(db, at + 330, settings)['latest_speed'])
+                with db:
+                    storage.begin_diagnostic(db, 'hourly', str(int(slot) + 1), at + 3600, False)
+                    storage.abort_diagnostics(db)
+                self.assertNotIn('hourly', [item[0] for item in monitor.scheduled_diagnostics(db, settings, at + 3630)])
 
     def test_target_selection_is_local_and_disabled_incidents_have_no_recovery(self):
         with tempfile.TemporaryDirectory() as directory:

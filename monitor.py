@@ -307,7 +307,10 @@ def scheduled_diagnostics(db, settings, now):
         choices.append(('baseline_snapshot', window['slot'], False, window, None))
     current_hour = now < min(hourly_end, hourly_start + max(120, interval * 3))
     if (current_hour or settings['connection_medium'] == 'system') and (settings['hourly_checks'] or settings['hourly_speed']):
-        choices.append(('hourly', hourly_slot, False, None, None))
+        aborted = db.execute("SELECT 1 FROM diagnostics WHERE kind='hourly_aborted' AND slot GLOB ? LIMIT 1",
+                             (hourly_slot + ':*',)).fetchone()
+        if not aborted:
+            choices.append(('hourly', hourly_slot, False, None, None))
     if daily and now < daily['end'] and daily['speed']:
         # Profiles upgraded during the window already stored this transfer with the snapshot.
         legacy = db.execute("SELECT run_speed FROM diagnostics WHERE kind='baseline_snapshot' AND slot=?",
