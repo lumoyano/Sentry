@@ -11,6 +11,7 @@ from tkinter import filedialog, font, messagebox, simpledialog, ttk
 from urllib.parse import urlencode
 
 from admin_client import Client
+from admin_connection import Tunnel, discover
 
 
 SETUP_GUIDE = Path(__file__).resolve().parent / 'docs' / 'ADMIN.md'
@@ -119,6 +120,7 @@ class Editor:
 class Desktop:
     def __init__(self, root, port):
         self.root, self.port = root, port
+        self.local_port, self.tunnel, self.pending_tunnel = port, None, None
         self.token = ''
         self.profile = ''
         self.workspace = None
@@ -140,6 +142,7 @@ class Desktop:
         self.selector.pack(side='left')
         self.selector.bind('<<ComboboxSelected>>', self.change_profile)
         ttk.Button(toolbar, text='Refresh', command=self.refresh).pack(side='left', padx=6)
+        ttk.Button(toolbar, text='Connect…', command=self.connect_dialog).pack(side='left', padx=(0, 6))
         self.access = ttk.Button(toolbar, text='Unlock', command=self.unlock)
         self.access.pack(side='left')
         self.apply = ttk.Button(toolbar, text='Restart changed collectors', command=self.restart_changed)
@@ -179,6 +182,7 @@ class Desktop:
         ttk.Label(footer, textvariable=self.status).pack(side='left', fill='x', expand=True)
         root.bind('<F5>', lambda _event: self.refresh())
         root.bind('<F1>', lambda _event: self.show_setup())
+        root.protocol('WM_DELETE_WINDOW', self.close)
         root.after(40, self.receive)
         root.after_idle(self.refresh)
 
@@ -210,6 +214,104 @@ class Desktop:
         ttk.Button(window, text='Close', command=window.destroy).grid(row=1, columnspan=2, sticky='e', padx=8, pady=8)
         window.bind('<Escape>', lambda _event: window.destroy())
         view.focus_set()
+
+    def close(self):
+        for tunnel in (self.pending_tunnel, self.tunnel):
+            if tunnel:
+                tunnel.close()
+        self.root.destroy()
+
+    def use_transport(self, tunnel=None):
+        if self.tunnel and self.tunnel is not tunnel:
+            self.tunnel.close()
+        self.tunnel = tunnel
+        self.port = tunnel.port if tunnel else self.local_port
+        self.token, self.profile, self.workspace = '', '', None
+        self.pending.clear()
+        self.refresh()
+
+    def connect_dialog(self):
+        if self.busy:
+            return
+        editor = Editor(self, 'Connect to Sentry')
+        host = editor.field(editor.body, 'Pi address or hostname', 'host')
+        editor.field(editor.body, 'SSH username', 'user')
+        editor.field(editor.body, 'SSH port', 'ssh_port', 22)
+        editor.field(editor.body, 'Pi management API port', 'api_port', 8766)
+        editor.field(editor.body, 'SSH key file (optional)', 'identity')
+        editor.field(editor.body, 'Desktop IPv4 for discovery (optional)', 'source')
+        results = editor.field(editor.body, 'Discovered devices', 'device', '', choices=('No devices found',))
+        results.configure(state='disabled')
+        choices = {}
+        ttk.Label(editor.body, text='On Windows, OpenSSH opens a window for host verification and passwords.',
+                  wraplength=390).grid(columnspan=2, sticky='w', pady=(8, 0))
+
+        def choose(_event):
+            device = choices.get(results.get())
+            if device:
+                for key, value in (('host', device['address']), ('user', device['user']),
+                                   ('ssh_port', device['ssh_port']), ('api_port', device['api_port'])):
+                    editor.values[key].set(value)
+                host.focus_set()
+
+        results.bind('<<ComboboxSelected>>', choose)
+
+        def search():
+            source = editor.values['source'].get().strip()
+
+            def found(devices):
+                if not editor.window.winfo_exists():
+                    return
+                choices.clear()
+                for item in devices:
+                    choices[f"{item['name']} ({item['address']}:{item['ssh_port']})"] = item
+                results.configure(values=tuple(choices), state='readonly' if choices else 'disabled')
+                editor.values['device'].set('')
+                editor.error.set('Select a device to copy its details.' if choices else 'No reply on this LAN. You can enter an address above.')
+
+            self.submit(lambda _client: discover(source), found, editor=editor)
+
+        def connect():
+            if self.busy:
+                return
+            values = editor.get()
+            try:
+                tunnel = Tunnel(values['host'].strip(), values['user'].strip(), int(values['ssh_port']),
+                                int(values['api_port']), values['identity'].strip())
+            except (ValueError, OSError) as exc:
+                editor.error.set(str(exc))
+                return
+            self.pending_tunnel = tunnel
+
+            def ready(_value):
+                self.pending_tunnel = None
+                if editor.window.winfo_exists():
+                    editor.window.destroy()
+                    self.use_transport(tunnel)
+                else:
+                    tunnel.close()
+
+            self.submit(lambda _client: tunnel.wait(), ready, editor=editor)
+            editor.error.set('Waiting for SSH sign-in and the Pi management API…')
+
+        def cancel(_event=None):
+            if self.pending_tunnel:
+                self.pending_tunnel.close()
+                self.pending_tunnel = None
+            editor.window.destroy()
+
+        def use_local():
+            if not self.busy:
+                cancel()
+                self.use_transport()
+
+        ttk.Button(editor.body, text='Discover on LAN', command=search).grid(sticky='w', pady=5)
+        ttk.Button(editor.buttons, text='Use existing tunnel', command=use_local).pack(side='left')
+        ttk.Button(editor.buttons, text='Cancel', command=cancel).pack(side='right')
+        ttk.Button(editor.buttons, text='Connect', command=connect).pack(side='right', padx=6)
+        editor.window.protocol('WM_DELETE_WINDOW', cancel)
+        editor.window.bind('<Escape>', cancel)
+        host.focus_set()
 
     def submit(self, job, then, *, editor=None, token=None):
         if self.busy:
@@ -285,7 +387,8 @@ class Desktop:
         for item in (*self.content.winfo_children(), *self.actions.winfo_children()):
             item.destroy()
         self.access.configure(text='Lock' if self.token else 'Unlock')
-        self.access_text.set(f'127.0.0.1:{self.port}  |  ' + ('Unlocked' if self.token else 'Read-only'))
+        connection = f'{self.tunnel.host} via SSH' if self.tunnel else f'127.0.0.1:{self.port}'
+        self.access_text.set(connection + '  |  ' + ('Unlocked' if self.token else 'Read-only'))
         self.apply.state(['!disabled' if self.token and self.pending else 'disabled'])
         self.submit(lambda client: self.fetch(client, page, selected),
                     lambda result: self.display(page, selected, result, message))

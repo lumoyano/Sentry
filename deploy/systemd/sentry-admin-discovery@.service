@@ -1,0 +1,14 @@
+[Unit]
+Description=Sentry admin discovery on %i
+After=sentry-api.service
+Wants=sentry-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/sentry-wifi/current
+ExecStart=/usr/bin/python3 -u monitor.py announce-admin --interface %i
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

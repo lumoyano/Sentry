@@ -1,8 +1,10 @@
 """Run Sentry's collector or serve its read-only testing API."""
 
 import argparse
+import getpass
 import json
 import signal
+import socket
 import sqlite3
 import time
 from collections import deque
@@ -16,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import config
 import baselines
 import admin_console
+import admin_connection
 import field_tools
 import insights
 import network_check
@@ -561,6 +564,12 @@ def main():
     subcommands.add_parser('collect')
     subcommands.add_parser('request-speed')
     subcommands.add_parser('admin-token', help='show the local console token at the terminal')
+    announcement = subcommands.add_parser('announce-admin', help='answer admin discovery on one local IPv4 interface')
+    announcement.add_argument('--interface', required=True)
+    announcement.add_argument('--name', default=socket.gethostname())
+    announcement.add_argument('--ssh-user', default=getpass.getuser())
+    announcement.add_argument('--ssh-port', type=int, default=22)
+    announcement.add_argument('--api-port', type=int, default=8766)
     check = subcommands.add_parser('network-check', help='check link expectations or one destination on a selected interface')
     check.add_argument('--tcp-port', type=int, help='check one TCP port on a bare host instead of ping')
     check.add_argument('--expect-subnet', help='expected assigned IPv4 subnet in CIDR notation')
@@ -601,6 +610,11 @@ def main():
     serve.add_argument('--admin', action='store_true', help='enable the authenticated desktop administration API')
     options = parser.parse_args()
     try:
+        if options.command == 'announce-admin':
+            network_check._interface_files(options.interface)
+            admin_connection.announce(lambda: telemetry.interface_ipv4_prefixes(options.interface), options.name,
+                                      options.ssh_user, options.ssh_port, options.api_port)
+            return
         if options.command in ('network-check', 'trace-path'):
             expect = {key: value for key, value in vars(options).items() if key.startswith('expect_')}
             report = network_check.run(options.interface, options.target, port=getattr(options, 'tcp_port', None),

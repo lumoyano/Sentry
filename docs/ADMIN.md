@@ -4,7 +4,11 @@ Use the **ⓘ Setup** button in the upper-right corner or press **F1** to open t
 
 ## 1. Connect to the Pi
 
-The desktop app connects through a local port. If **Connections** already shows your Pi's profiles, the tunnel is ready. Otherwise, run this in PowerShell and leave that terminal open. Replace `<pi-user>` and `<pi-wifi-ip>` with the Pi's SSH username and Wi-Fi address.
+Start the desktop app and choose **Connect…**. Enter the Pi’s IP address or DNS hostname and its SSH username. Keep SSH port `22` and Pi management API port `8766` unless the Pi uses different values. You can specify an SSH key file or use your OpenSSH defaults.
+
+On Windows, OpenSSH opens its own window for host-key verification, passwords, and key passphrases. Verify a new host key against the Pi before accepting it. Keep that SSH window open while using the connection. On Linux, the direct option uses existing noninteractive SSH credentials, such as an SSH agent. Sentry’s **Unlock** still uses the separate Sentry admin token.
+
+If somebody already opened a local SSH tunnel, choose **Connect… → Use existing tunnel**. The desktop app uses the local port configured at startup. To open a tunnel yourself, run this in PowerShell and leave that terminal open. Replace `<pi-user>` and `<pi-wifi-ip>` with the Pi's SSH username and Wi-Fi address.
 
 ```sh
 ssh -N -L 127.0.0.1:8766:127.0.0.1:8766 <pi-user>@<pi-wifi-ip>
@@ -16,7 +20,20 @@ Open another PowerShell window in the Sentry folder on the workstation to start 
 python admin_desktop.py
 ```
 
-The app needs Python with Tk. Use `--port` if your local SSH tunnel listens on a port other than `8766`. If the connection fails, check that the SSH terminal is still open, then click **Refresh** or press **F5**. The supervised Pi API uses `--admin`.
+The app needs Python with Tk. Use `--port` if your local SSH tunnel listens on a port other than `8766`. The supervised Pi API uses `--admin`.
+
+### Discover the Pi on a LAN
+
+On the Pi, enable discovery for the interface you want to announce. This example runs it in the foreground on Wi-Fi. Use `eth0` for Ethernet. Override the printed device name and SSH/API connection details with `--name`, `--ssh-user`, `--ssh-port`, and `--api-port` if needed.
+
+```sh
+cd ~/sentry-wifi/current
+python3 monitor.py announce-admin --interface wlan0
+```
+
+For persistent discovery on a supervised Pi, copy `deploy/systemd/sentry-admin-discovery@.service` to `~/.config/systemd/user/`, run `systemctl --user daemon-reload`, and enable `sentry-admin-discovery@wlan0.service` with `systemctl --user enable --now`. Discovery is opt-in and the service replies only to local IPv4 multicast requests. The reply carries a device name and SSH connection details. SSH verifies the device independently before authentication.
+
+In the desktop app, choose **Connect… → Discover on LAN**, then select the device in **Discovered devices** to fill in the connection form. If the workstation has several network interfaces, you can enter its local IPv4 address on the Pi’s LAN. Guest Wi-Fi, separate subnets, and networks that block multicast may require entering the Pi’s address manually.
 
 ## 2. Unlock and navigate
 
