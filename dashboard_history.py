@@ -159,7 +159,7 @@ def baselines(db, query):
 def throughput(db, query, *, daily=False):
     rows = db.execute(
         "SELECT started_at,kind,payload FROM diagnostics WHERE run_speed=1 AND started_at>=? AND started_at<? "
-        "AND completed_at IS NOT NULL AND (?=0 OR kind='baseline_snapshot' OR "
+        "AND completed_at IS NOT NULL AND (?=0 OR kind IN ('baseline_snapshot','daily_speed') OR "
         "(kind='baseline' AND json_extract(payload,'$.kind')='daily')) "
         "ORDER BY started_at DESC,id DESC LIMIT ?", (query.start, query.end, daily, query.limit + 1)).fetchall()
     measurements = []

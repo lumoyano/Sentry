@@ -3,13 +3,16 @@
 import argparse
 import getpass
 import json
+import os
 import signal
 import socket
 import sqlite3
+import tempfile
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import median
@@ -31,6 +34,7 @@ from resolver import Resolver
 
 
 SPEED_REQUEST_TTL = 900
+SPEED_LOCK = (Path(tempfile.gettempdir()) if os.name == 'nt' else Path.home() / '.cache') / 'sentry' / 'transfer'
 STATUS_ROLES = {'gateway': 'gateway', 'uplink': 'uplink', 'host': 'monitored_hosts', 'service': 'monitored_services'}
 
 
@@ -54,7 +58,7 @@ def round_checks(settings, workers, endpoints=None, resolver=None, network_ready
     interface = settings['interface']
     key = telemetry.link_key(settings)
     checks = {key: probes.carrier(interface)} if interface else {}
-    endpoints = settings['endpoints'] if endpoints is None else endpoints
+    endpoints = settings.get('collection_targets', settings['endpoints']) if endpoints is None else endpoints
     ready = telemetry.in_configured_subnet(settings) if network_ready is None else network_ready
 
     def mark_targets(state, reason):
@@ -97,9 +101,9 @@ def round_checks(settings, workers, endpoints=None, resolver=None, network_ready
 def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, speed_context=None, resolver=None, routes=None):
     readings = [sample[1] for sample in samples]
     program_checks = {}
-    if kind in ('hourly', 'baseline_snapshot'):
+    if kind in ('hourly', 'baseline_snapshot') and settings['hourly_checks']:
         programs = []
-        for endpoint in settings['endpoints']:
+        for endpoint in settings['collection_targets']:
             if 'hourly_url' in endpoint:
                 program = {'name': endpoint['name'], 'url': endpoint['hourly_url'],
                            'expected_status': endpoint.get('hourly_expected_status', 200),
@@ -122,7 +126,12 @@ def run_diagnostic(settings, kind, samples, speed_blocker, trigger_endpoints, sp
         elif interface and probes.carrier(interface)['result'] != 'pass':
             speed = probes.result('skipped', 'carrier_not_ready')
         else:
-            speed = probes.measure_speed(settings['speed'], interface, resolver, routes, bool(settings.get('route_anchor')))
+            cloudflare = settings['speed']['provider'] == 'cloudflare'
+            if cloudflare and resolver is None:
+                servers, _ = network_check._network_manager(interface)
+                resolver = Resolver(next(iter(servers), None), interface)
+            speed = probes.measure_speed(settings['speed'], interface, resolver, routes,
+                                         bool(settings.get('route_anchor')), require_routed=cloudflare)
         speed.setdefault('destination', target_details.display_destination(settings['speed']['url']))
     summary = {}
     for name in dict.fromkeys(name for reading in readings for name in reading):
@@ -186,19 +195,63 @@ def cooldown_clears_before(settings, reason, last_speed, deadline):
             and last_speed + settings['speed']['cooldown_s'] + settings['interval_s'] < deadline)
 
 
-def diagnostic_candidates(settings, now, first_round_at, speed_blocker, speed_requested, requested_slot=None,
-                          *, last_speed=None):
-    automatic = (settings.get('speed') or {}).get('automatic', True)
-    if speed_blocker is None and requested_slot:
-        yield 'manual', requested_slot, None
-    if first_round_at is not None:
-        interval = settings['hourly_interval_s']
-        hourly_slot = int(now // interval)
-        reason = speed_blocker if settings['hourly_speed'] else 'hourly_speed_disabled'
-        if not cooldown_clears_before(settings, reason, last_speed, (hourly_slot + 1) * interval):
-            yield 'hourly', str(hourly_slot), reason
-    if automatic and speed_blocker is None and speed_requested:
-        yield 'triggered', str(int(now * 1000)), None
+def hourly_window(settings, now):
+    interval = settings['hourly_interval_s']
+    phase = interval // 2 if settings['connection_medium'] == 'ethernet' else 0
+    slot = int((now - phase) // interval)
+    start = slot * interval + phase
+    window = interval if settings['connection_medium'] == 'system' else interval // 2
+    return str(slot), start, start + window
+
+
+def defer_speed(settings, reason, now, last_speed, deadline):
+    return now + settings['interval_s'] < deadline and (
+        reason == 'speed_transfer_busy' or cooldown_clears_before(settings, reason, last_speed, deadline))
+
+
+def reserve_speed(stack, settings, db, now, last_speed, network_ready, speed_path_blocker):
+    reason = speed_block_reason(settings, db, now, last_speed)
+    if reason:
+        return reason
+    if not network_ready:
+        return 'outside_configured_subnet'
+    if speed_path_blocker:
+        return speed_path_blocker
+    try:
+        stack.enter_context(collector_lock(SPEED_LOCK))
+    except BlockingIOError:
+        return 'speed_transfer_busy'
+    except OSError as error:
+        if error.errno == 13 and os.name == 'nt':
+            return 'speed_transfer_busy'
+        return 'speed_lock_unavailable'
+    return None
+
+
+def speed_path_reason(settings, routes=None, resolver=None):
+    speed = settings['speed']
+    if not speed or speed['provider'] != 'cloudflare':
+        return None
+    interface = settings['interface']
+    if probes.carrier(interface)['result'] != 'pass':
+        return 'carrier_not_ready'
+    routes = routes or telemetry.RouteInspector(interface)
+    if not routes.gateway():
+        return 'routed_path_required'
+    server = resolver.server if resolver else settings['dns_server']
+    if not server:
+        servers, _ = network_check._network_manager(interface)
+        server = next(iter(servers), None)
+    if not server:
+        return 'dns_not_configured'
+    if not routes.lookup(server):
+        return 'dns_no_interface_route'
+    return None
+
+
+def run_reserved(stack, job, *args):
+    with stack:
+        return job(*args)
 
 
 def run_baseline(settings, window, reason, context, resolver, routes):
@@ -215,11 +268,15 @@ def run_baseline(settings, window, reason, context, resolver, routes):
         if window['kind'] == 'daily':
             row = reader.execute("SELECT payload FROM diagnostics WHERE kind='baseline_snapshot' AND slot=?",
                                  (window['slot'],)).fetchone()
+            transfer = reader.execute("SELECT payload FROM diagnostics WHERE kind='daily_speed' AND slot=?",
+                                      (window['slot'],)).fetchone()
     if window['kind'] == 'daily':
         diagnostics = json.loads(row['payload']) if row and row['payload'] else {
             'speed': None, 'speed_context': None, 'speed_skip_reason': 'baseline_snapshot_missed'}
         report['snapshot'] = ({key: diagnostics[key] for key in ('observed_at', 'checks', 'program_checks')}
                               if 'observed_at' in diagnostics else {'state': 'missed'})
+        if transfer and transfer['payload']:
+            diagnostics = json.loads(transfer['payload'])
     else:
         _, diagnostics = run_diagnostic(settings, 'baseline_speed', (), reason, [], context, resolver, routes)
     report.update({key: diagnostics[key] for key in ('speed', 'speed_context', 'speed_skip_reason')})
@@ -228,16 +285,48 @@ def run_baseline(settings, window, reason, context, resolver, routes):
 
 def baseline_work(db, settings, now):
     daily = baselines.daily_window(settings, now, include_open=True)
-    if daily and now < daily['end'] and not storage.has_diagnostic(db, 'baseline_snapshot', daily['slot']):
+    if settings['baseline_capture'] and daily and now < daily['end'] and not storage.has_diagnostic(db, 'baseline_snapshot', daily['slot']):
         return {**daily, 'kind': 'daily_snapshot'}
     manual = baselines.queued(settings)
     if manual and manual['end'] <= now:
         if not storage.has_diagnostic(db, 'baseline', manual['slot']):
             return manual
         baselines.request_path(settings).unlink(missing_ok=True)
-    if daily and now >= daily['end'] and not storage.has_diagnostic(db, 'baseline', daily['slot']):
+    if settings['baseline_capture'] and daily and now >= daily['end'] and not storage.has_diagnostic(db, 'baseline', daily['slot']):
         return daily
     return None
+
+
+def scheduled_diagnostics(db, settings, now):
+    interval = settings['interval_s']
+    hourly_slot, hourly_start, hourly_end = hourly_window(settings, now)
+    daily = baselines.daily_window(settings, now, include_open=True)
+    window = baseline_work(db, settings, now)
+    choices = []
+    if window and window['kind'] == 'daily_snapshot':
+        choices.append(('baseline_snapshot', window['slot'], False, window, None))
+    current_hour = now < min(hourly_end, hourly_start + max(120, interval * 3))
+    if (current_hour or settings['connection_medium'] == 'system') and (settings['hourly_checks'] or settings['hourly_speed']):
+        choices.append(('hourly', hourly_slot, False, None, None))
+    if daily and now < daily['end'] and daily['speed']:
+        # Profiles upgraded during the window already stored this transfer with the snapshot.
+        legacy = db.execute("SELECT run_speed FROM diagnostics WHERE kind='baseline_snapshot' AND slot=?",
+                            (daily['slot'],)).fetchone()
+        if not legacy or not legacy[0]:
+            choices.append(('daily_speed', daily['slot'], True, None, daily['end']))
+    if settings['hourly_speed'] and now < hourly_end:
+        legacy = db.execute("SELECT run_speed FROM diagnostics WHERE kind='hourly' AND slot=?",
+                            (hourly_slot,)).fetchone()
+        if legacy and not legacy[0]:
+            # Phase changes retain previous slot IDs and respect recent legacy attempts.
+            old_attempt = db.execute("SELECT 1 FROM diagnostics WHERE kind='hourly' AND run_speed=1 "
+                                     "AND started_at>=? LIMIT 1", (hourly_start,)).fetchone()
+            if not old_attempt:
+                choices.append(('hourly_speed', hourly_slot, True, None, hourly_end))
+    if window and window['kind'] != 'daily_snapshot':
+        choices.append(('baseline', window['slot'], window['speed'] and window['kind'] != 'daily',
+                        window, None))
+    return choices
 
 
 def wan_latency_evidence(db, settings, wan_targets, checks, streaks, observed):
@@ -282,16 +371,19 @@ def due_endpoints(endpoints, intervals, deadlines, now):
 def collect(settings):
     path = settings['database']
     interval = settings['interval_s']
-    endpoint_options = {target['name']: target for target in settings['endpoints']}
-    exempt_targets = tuple(name for name, target in endpoint_options.items() if not target.get('incident_on_failure', True))
-    hourly_targets = {name for name, target in endpoint_options.items() if 'hourly_url' in target}
+    targets = settings['collection_targets']
+    endpoint_options = {target['name']: target for target in targets}
+    exempt_targets = tuple(target['name'] for target in settings['endpoints'] if not target.get('incident_on_failure', True))
+    hourly_targets = {target['name'] for target in targets if settings['hourly_checks'] and 'hourly_url' in target}
+    regular_targets = targets if settings['regular_checks'] else ()
+    disabled = {target['name'] for target in settings['endpoints']}
     wan_targets = {name for name, target in endpoint_options.items() if target['role'] == 'uplink' and 'ping' in target}
     hourly_policy = settings['failure_confirmations'], settings['recovery_confirmations']
     automatic = settings['speed'] and settings['speed']['automatic']
     retention_days = settings['raw_retention_days']
     with collector_lock(path):
-        storage.initialize(path, exempt_targets, interval, {*endpoint_options, telemetry.link_key(settings)},
-                           hourly_targets=hourly_targets)
+        storage.initialize(path, exempt_targets, interval, {telemetry.link_key(settings), *(target['name'] for target in regular_targets)},
+                           hourly_targets=hourly_targets, disabled_targets=disabled, speed_enabled=bool(settings['speed']))
         with closing(storage.connect(path)) as db, ThreadPoolExecutor(max_workers=8) as probes_pool, \
                 ThreadPoolExecutor(max_workers=1) as diagnostics_pool:
             deadline = time.monotonic()
@@ -309,7 +401,7 @@ def collect(settings):
             interface = settings['interface']
             routes = telemetry.RouteInspector(interface) if interface else None
             deadlines = {}
-            intervals = {item['name']: item.get('interval_s', interval) for item in settings['endpoints']}
+            intervals = {item['name']: item.get('interval_s', interval) for item in regular_targets}
             intervals[key] = interval
             wan_streaks = {}
             last_speed = storage.last_speed(db)
@@ -345,7 +437,7 @@ def collect(settings):
                         routes.reset()
                     if resolver:
                         resolver = Resolver(settings['dns_server'], interface)
-                due = due_endpoints(settings['endpoints'], intervals, deadlines, tick_at)
+                due = due_endpoints(regular_targets, intervals, deadlines, tick_at)
                 checks = round_checks(settings, probes_pool, due, resolver, network_ready, routes)
                 for name, reading in checks.items():
                     if name in endpoint_options:
@@ -382,58 +474,51 @@ def collect(settings):
                 recorded_at = observed
                 if pending is None:
                     now = time.time()
-                    window = baseline_work(db, settings, now)
-                    if window:
-                        snapshot = window['kind'] == 'daily_snapshot'
-                        wants_speed = window['speed'] and window['kind'] != 'daily'
-                        reason = ('outside_configured_subnet' if not network_ready else
-                                  speed_block_reason(settings, db, now, last_speed)) if wants_speed else (
-                                      'baseline_speed_disabled' if snapshot else 'passive_baseline')
-                        if snapshot and cooldown_clears_before(settings, reason, last_speed, window['end']):
-                            window = None
-                    if window:
-                        with db:
-                            identifier = storage.begin_diagnostic(
-                                db, 'baseline_snapshot' if snapshot else 'baseline', window['slot'], now, reason is None)
-                        if identifier is not None:
-                            context = {'observed_at': storage.utc(observed), 'checks': checks,
-                                       'connection': connection_state} if reason is None else None
-                            pending = identifier, diagnostics_pool.submit(run_baseline, settings, window, reason,
-                                                                           context, resolver, routes)
-                            if reason is None:
-                                last_speed = now
-                if pending is None and network_ready:
-                    now = time.time()
-                    blocked = speed_block_reason(settings, db, now, last_speed)
-                    queued = queued_speed(settings, now, remove_expired=True) if settings['speed'] else None
-                    queued_slot = queued['slot'] if queued else None
-                    requested = automatic and blocked is None and (latency_evidence or storage.monitoring_speed(db))
-                    first_round_at = recent_samples[0][0] if len(recent_samples) == 3 else None
-                    for kind, slot, reason in diagnostic_candidates(settings, now, first_round_at, blocked, requested,
-                                                                    queued_slot, last_speed=last_speed):
+                    choices = scheduled_diagnostics(db, settings, now)
+                    if queued := queued_speed(settings, now, remove_expired=True) if settings['speed'] else None:
+                        choices.append(('manual', queued['slot'], True, None, None))
+                    if automatic and (latency_evidence or storage.monitoring_speed(db)):
+                        choices.append(('triggered', str(int(now * 1000)), True, None, None))
+                    path_blocker = None
+                    checked_path = False
+                    for kind, slot, wants_speed, work, expires in choices:
                         if storage.has_diagnostic(db, kind, slot):
                             if kind == 'manual':
                                 speed_request_path(settings).unlink(missing_ok=True)
                             continue
-                        run_speed = reason is None
-                        at = time.time()
-                        with db:
-                            identifier = storage.begin_diagnostic(db, kind, slot, at, run_speed)
-                        if identifier is not None:
-                            if kind == 'manual':
-                                speed_request_path(settings).unlink(missing_ok=True)
-                            triggers = sorted(latency_evidence) if kind == 'triggered' else []
-                            samples = tuple(recent_samples) if kind == 'hourly' else ()
+                        with ExitStack() as lock:
+                            reason = 'hourly_speed_separate' if kind == 'hourly' and settings['hourly_speed'] else (
+                                'hourly_speed_disabled' if kind == 'hourly' else
+                                'daily_speed_separate' if kind == 'baseline_snapshot' and settings['baseline_speed'] else
+                                'baseline_speed_disabled' if kind == 'baseline_snapshot' else 'passive_baseline')
+                            if wants_speed:
+                                if not checked_path:
+                                    path_blocker = speed_path_reason(settings, routes, resolver)
+                                    checked_path = True
+                                reason = reserve_speed(lock, settings, db, now, last_speed, network_ready, path_blocker)
+                                retry = reason in ('speed_transfer_busy', 'speed_cooldown')
+                                if expires and defer_speed(settings, reason, now, last_speed, expires):
+                                    continue
+                                if reason and (kind in ('manual', 'triggered') or (retry and expires is None)):
+                                    continue
+                            run_speed = wants_speed and reason is None
+                            with db:
+                                identifier = storage.begin_diagnostic(db, kind, slot, now, run_speed)
+                            if identifier is None:
+                                continue
                             context = {'observed_at': storage.utc(observed), 'checks': checks,
                                        'connection': connection_state} if run_speed else None
+                            triggers = sorted(latency_evidence) if kind == 'triggered' else []
                             if triggers:
                                 context['wan_latency'] = latency_evidence
-                            pending = identifier, diagnostics_pool.submit(
-                                run_diagnostic, settings, kind, samples, reason, triggers, context, resolver,
-                                routes,
-                            )
+                            if kind == 'manual':
+                                speed_request_path(settings).unlink(missing_ok=True)
+                            samples = tuple(recent_samples) if kind == 'hourly' else ()
+                            job, args = (run_baseline, (settings, work, reason, context, resolver, routes)) if work else (
+                                run_diagnostic, (settings, kind, samples, reason, triggers, context, resolver, routes))
+                            pending = identifier, diagnostics_pool.submit(run_reserved, lock.pop_all(), job, *args)
                             if run_speed:
-                                last_speed = at
+                                last_speed = now
                                 if triggers:
                                     wan_streaks.clear()
                             break
@@ -444,18 +529,49 @@ def collect(settings):
                     deadline += missed * interval
 
 
+def next_hourly_start(settings, now):
+    _, start, _ = hourly_window(settings, now)
+    return start + settings['hourly_interval_s']
+
+
+def next_daily_start(settings, now):
+    at = datetime.fromtimestamp(now)
+    start = at.replace(hour=settings['baseline_hour'], minute=0, second=0, microsecond=0)
+    return (start + timedelta(days=1) if start <= at else start).timestamp()
+
+
 def speed_status(db, now, settings, limit):
     speed = settings['speed']
     attempts = storage.speed_attempts_since(db, now - 86400) if speed else 0
     blocked = speed_block_reason(settings, db, now, storage.last_speed(db))
+    if not blocked:
+        blocked = speed_path_reason(settings) if telemetry.in_configured_subnet(settings) else 'outside_configured_subnet'
+    schedules = {'hourly': bool(speed and settings['hourly_speed']),
+                 'daily_baseline': bool(speed and settings['baseline_speed'])}
+    outcomes = {}
+    for schedule, kind, legacy_kind in (('hourly', 'hourly_speed', 'hourly'),
+                                         ('daily_baseline', 'daily_speed', 'baseline_snapshot')):
+        latest = db.execute("SELECT kind,started_at,completed_at,payload FROM diagnostics "
+                            "WHERE kind=? OR (kind=? AND run_speed=1) ORDER BY started_at DESC,id DESC LIMIT 1",
+                            (kind, legacy_kind)).fetchone()
+        if latest:
+            data = json.loads(latest['payload']) if latest['payload'] else {}
+            reading = data.get('speed') or {}
+            outcomes[schedule] = {'at': storage.utc(latest['started_at']),
+                                  'result': reading.get('result') or ('skipped' if latest['completed_at'] else 'pending'),
+                                  'reason': reading.get('reason') or data.get('speed_skip_reason')}
+        else:
+            outcomes[schedule] = None
     return {'enabled': speed is not None, 'connection': telemetry.identity(settings),
             'peer': urlsplit(speed['url']).hostname if speed else None,
             'configured_bytes': speed['bytes'] if speed else None,
             'upload_peer': urlsplit(speed['upload_url']).hostname if speed and 'upload_url' in speed else None,
             'configured_upload_bytes': speed.get('upload_bytes') if speed else None,
             'automatic': speed['automatic'] if speed else False,
-            'scheduled': {'hourly': bool(speed and settings['hourly_speed']),
-                          'daily_baseline': bool(speed and settings['baseline_speed'])},
+            'scheduled': schedules, 'last_scheduled': outcomes,
+            'next_scheduled': {'hourly': storage.utc(next_hourly_start(settings, now)) if schedules['hourly'] else None,
+                               'daily_baseline': storage.utc(next_daily_start(settings, now)) if schedules['daily_baseline'] else None},
+            'next_hourly_check': storage.utc(next_hourly_start(settings, now)) if settings['hourly_checks'] else None,
             'block_reason': blocked, 'queued': queued_speed(settings, now) if speed else None,
             'budget': {'used': attempts, 'limit': speed['max_tests_per_day'], 'window_s': 86400} if speed else None,
             'tests': storage.diagnostics(db, limit, speed_only=True)}
@@ -467,7 +583,13 @@ def profile_key(settings):
 
 def profile_status(db, now, settings):
     status = storage.status(db, now, settings['interval_s'] * 3, settings['endpoints'], settings['configuration_id'])
+    active = {target['name'] for target in settings.get('collection_targets', settings['endpoints'])}
+    if not settings.get('regular_checks', True):
+        active.clear()
     for endpoint in settings['endpoints']:
+        if endpoint['name'] not in active:
+            status[STATUS_ROLES[endpoint['role']]][endpoint['name']].update(
+                result='skipped', reason='check_disabled', stale=True)
         status[STATUS_ROLES[endpoint['role']]][endpoint['name']].setdefault(
             'destination', target_details.display_destination(endpoint.get('ping') or endpoint['url']))
     latest = status['latest'] or {}
@@ -762,7 +884,14 @@ def main():
         }
         if options.command in field_commands:
             arguments = {name: value for name, value in vars(options).items() if name not in ('command', 'config')}
-            print(json.dumps(field_commands[options.command](**arguments), indent=2, ensure_ascii=True))
+            with ExitStack() as lock:
+                if options.command == 'wan-speed':
+                    try:
+                        lock.enter_context(collector_lock(SPEED_LOCK))
+                    except BlockingIOError as error:
+                        raise ValueError('Another Sentry speed test is running. Try again after it completes.') from error
+                result = field_commands[options.command](**arguments)
+            print(json.dumps(result, indent=2, ensure_ascii=True))
             return
         settings = config.load(options.config)
         if options.command == 'collect':

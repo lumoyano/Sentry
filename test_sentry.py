@@ -8,10 +8,10 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, ExitStack
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
@@ -241,11 +241,86 @@ class IncidentsTest(unittest.TestCase):
 
 class ScheduleTest(unittest.TestCase):
     def test_hourly_throughput_runs_with_latency_triggers_off(self):
-        settings = {'speed': {'automatic': False}, 'hourly_interval_s': 3600, 'hourly_speed': True}
-        self.assertEqual(list(monitor.diagnostic_candidates(settings, 3601, 3590, None, True)),
-                         [('hourly', '1', None)])
-        self.assertEqual(list(monitor.diagnostic_candidates(settings, 3601, 3590, 'speed_budget_exhausted', False)),
-                         [('hourly', '1', 'speed_budget_exhausted')])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'wifi.toml'
+            path.write_text('interface="wlan0"\nendpoints=[]\nhourly_speed=true\n[speed]\n')
+            settings = config.load(path)
+            self.assertEqual(settings['speed']['provider'], 'cloudflare')
+            self.assertEqual(settings['speed']['max_tests_per_day'], 30)
+            self.assertFalse(settings['speed']['automatic'])
+            storage.initialize(settings['database'])
+            with closing(storage.connect(settings['database'])) as db, db:
+                at = datetime(2026, 12, 6, 2).timestamp()
+                slot, _, end = monitor.hourly_window(settings, at)
+                self.assertEqual([item[0] for item in monitor.scheduled_diagnostics(db, settings, at)], ['hourly'])
+                storage.begin_diagnostic(db, 'hourly', slot, at, False)
+                candidates = monitor.scheduled_diagnostics(db, settings, at + 300)
+                self.assertEqual([item[0] for item in candidates], ['hourly_speed'])
+                self.assertEqual(candidates[0][-1], end)
+                storage.begin_diagnostic(db, 'hourly_speed', slot, at + 300, True)
+                self.assertIsNone(storage.begin_diagnostic(db, 'hourly_speed', slot, at + 330, True))
+            storage.initialize(settings['database'])
+            with closing(storage.connect(settings['database'])) as db:
+                stored = storage.diagnostics(db, 1, speed_only=True)[0]
+                self.assertEqual(stored['measurements']['speed_skip_reason'], 'collector_interrupted')
+                self.assertIsNone(monitor.profile_status(db, at + 330, settings)['latest_speed'])
+
+    def test_target_selection_is_local_and_disabled_incidents_have_no_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'inventory.toml').write_text('[[endpoints]]\nname="app"\nrole="host"\nping="192.0.2.1"\n')
+            profiles = {}
+            for name in ('eth0', 'wlan0'):
+                path = root / (name + '.toml')
+                policy = 'excluded_targets=["app"]\nregular_checks=false\n' if name == 'eth0' else ''
+                path.write_text(f'interface="{name}"\nendpoints_file="inventory.toml"\n{policy}')
+                profiles[name] = config.load(path)
+            self.assertEqual(profiles['eth0']['collection_targets'], [])
+            self.assertEqual(profiles['wlan0']['collection_targets'], profiles['wlan0']['endpoints'])
+            path = profiles['eth0']['database']
+            storage.initialize(path)
+            with closing(storage.connect(path)) as db, db:
+                for at in (100, 130):
+                    storage.track(db, 'unreachable', 'app', at, probes.result('fail', 'ping_timeout'), 2, 2)
+            storage.initialize(path, active_targets={'ethernet'}, disabled_targets={'app'})
+            with closing(storage.connect(path)) as db:
+                incident = storage.incidents(db, 1)[0]
+                self.assertEqual(incident['closure_reason'], 'check_disabled')
+                self.assertIsNone(incident['recovery'])
+                status = monitor.profile_status(db, 131, profiles['eth0'])
+                self.assertEqual(status['monitored_hosts']['app']['reason'], 'check_disabled')
+
+    def test_two_interfaces_stagger_and_daily_speed_can_run_without_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'profile.toml'
+            path.write_text('interface="eth0"\nendpoints=[]\nbaseline_capture=false\nbaseline_speed=true\n[speed]\n')
+            settings = config.load(path)
+            at = datetime(2026, 12, 6, 3, 0, 5).timestamp()
+            wifi = {**settings, 'connection_medium': 'wifi'}
+            self.assertEqual(monitor.hourly_window(wifi, at)[1], at - 5)
+            self.assertEqual(monitor.next_hourly_start(settings, at), at + 1795)
+            self.assertEqual(monitor.hourly_window({**settings, 'hourly_interval_s': 600}, at + 300)[1], at + 295)
+            storage.initialize(settings['database'])
+            with closing(storage.connect(settings['database'])) as db, db:
+                self.assertEqual([item[0] for item in monitor.scheduled_diagnostics(db, settings, at)], ['daily_speed'])
+                self.assertEqual([item[0] for item in monitor.scheduled_diagnostics(db, settings, at + 1800)], ['hourly'])
+                self.assertEqual(monitor.scheduled_diagnostics(db, settings, at + 2400), [])
+
+    def test_cloudflare_needs_interface_dns_and_wan_route(self):
+        settings = {'speed': {'provider': 'cloudflare'}, 'interface': 'eth0', 'dns_server': None}
+        routes = Mock()
+        with patch('monitor.probes.carrier', return_value={'result': 'pass'}):
+            routes.gateway.return_value = None
+            self.assertEqual(monitor.speed_path_reason(settings, routes), 'routed_path_required')
+            routes.gateway.return_value = '192.0.2.1'
+            with patch('monitor.network_check._network_manager', return_value=([], {})):
+                self.assertEqual(monitor.speed_path_reason(settings, routes), 'dns_not_configured')
+            routes.lookup.return_value = None
+            self.assertEqual(monitor.speed_path_reason({**settings, 'dns_server': '192.0.2.2'}, routes),
+                             'dns_no_interface_route')
+            routes.lookup.return_value = {'interface': 'eth0'}
+            self.assertIsNone(monitor.speed_path_reason({**settings, 'dns_server': '192.0.2.2'}, routes))
 
     def test_budget_can_cover_hourly_and_daily_baseline_downloads(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -404,9 +479,6 @@ class ScheduleTest(unittest.TestCase):
             at = time.time()
             request = monitor.queued_speed(settings, at)
             self.assertIsNotNone(request)
-            self.assertEqual(list(monitor.diagnostic_candidates(settings, at, None, None, True, request['slot'])),
-                             [('manual', request['slot'], None)])
-            self.assertEqual(list(monitor.diagnostic_candidates(settings, at, None, 'speed_cooldown', True, request['slot'])), [])
             self.assertIsNone(monitor.queued_speed(settings, at + 901, remove_expired=True))
             self.assertFalse(monitor.speed_request_path(settings).exists())
 
@@ -430,30 +502,27 @@ class ScheduleTest(unittest.TestCase):
         window = baselines.daily_window(settings, at + 15 * 60)
         self.assertEqual(window['slot'], 'window:2026-12-06')
         self.assertEqual(window['end'] - window['start'], 1800)
-        ready = list(monitor.diagnostic_candidates(settings, at, at - 10, None, True))
-        self.assertEqual([item[0] for item in ready], ['hourly', 'triggered'])
-        cooling = list(monitor.diagnostic_candidates(settings, at, at - 10, 'speed_cooldown', True))
-        self.assertEqual(cooling, [ready[0]])
-        self.assertEqual([item[0] for item in monitor.diagnostic_candidates(settings, at, at - 3600, None, False)],
-                         ['hourly'])
-        later = list(monitor.diagnostic_candidates(settings, at + 3600, at + 3590, None, False))
-        self.assertEqual([item[0] for item in later], ['hourly'])
 
-    def test_scheduled_speed_waits_for_cooldown_inside_each_window(self):
-        settings = {'interval_s': 30, 'hourly_interval_s': 3600, 'hourly_speed': True,
-                    'speed': {'automatic': False, 'cooldown_s': 300}}
+    def test_scheduled_speed_waits_for_cooldown_or_a_busy_transfer(self):
         at = 3600
-        # A daily speed measurement just ran. Keep the hourly slot available until cooldown clears.
-        args = at + 30, at, 'speed_cooldown', False
-        self.assertEqual(list(monitor.diagnostic_candidates(settings, *args, last_speed=at)), [])
-        self.assertEqual(list(monitor.diagnostic_candidates(settings, at + 300, at, None, False,
-                                                           last_speed=at)), [('hourly', '1', None)])
-        # If the last transfer is too close to the end of the hour, record the skip in that hour.
-        self.assertEqual(list(monitor.diagnostic_candidates(settings, 7080, 7020, 'speed_cooldown', False,
-                                                           last_speed=7020)), [('hourly', '1', 'speed_cooldown')])
-        self.assertTrue(monitor.cooldown_clears_before(settings, 'speed_cooldown', at - 60, at + 1800))
-        self.assertFalse(monitor.cooldown_clears_before(settings, 'speed_cooldown', at, at + 300))
-        self.assertFalse(monitor.cooldown_clears_before(settings, 'speed_budget_exhausted', at, at + 1800))
+        settings = {'interval_s': 30, 'speed': {'cooldown_s': 300, 'max_tests_per_day': 1}}
+        self.assertTrue(monitor.defer_speed(settings, 'speed_cooldown', at + 30, at, at + 1800))
+        self.assertFalse(monitor.defer_speed(settings, 'speed_cooldown', at + 30, at, at + 300))
+        self.assertTrue(monitor.defer_speed(settings, 'speed_transfer_busy', at + 30, None, at + 300))
+        self.assertFalse(monitor.defer_speed(settings, 'speed_transfer_busy', at + 270, None, at + 300))
+        self.assertFalse(monitor.defer_speed(settings, 'speed_budget_exhausted', at, None, at + 1800))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.sqlite3'
+            storage.initialize(path)
+            with closing(storage.connect(path)) as db, db, ExitStack() as first, ExitStack() as second, \
+                    patch.object(monitor, 'SPEED_LOCK', path.parent / 'transfer'):
+                self.assertIsNone(monitor.reserve_speed(first, settings, db, at, None, True, None))
+                self.assertEqual(monitor.reserve_speed(second, settings, db, at, None, True, None),
+                                 'speed_transfer_busy')
+                first.close()
+                self.assertIsNone(monitor.reserve_speed(second, settings, db, at, None, True, None))
+                storage.begin_diagnostic(db, 'manual', '1', at, True)
+                self.assertEqual(monitor.speed_block_reason(settings, db, at + 301, at), 'speed_budget_exhausted')
 
     def test_daily_snapshot_runs_configured_checks_and_is_included_in_the_reference(self):
         settings = config.load(Path('config.example.toml'))

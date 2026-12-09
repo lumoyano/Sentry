@@ -16,7 +16,12 @@ failure_confirmations = 2
 recovery_confirmations = 2
 # raw_retention_days = 7 # Optional age-based pruning. Omit or use 0 to keep history.
 hourly_interval_s = 3600
-# Scheduled tests use the configured speed peer. The latency trigger is independent.
+# Each profile owns its test switches and target selection.
+regular_checks = true
+hourly_checks = true
+baseline_capture = true
+# excluded_targets = ["service_2"] # Disable this target on this interface only.
+# Choose a speed provider below before opting in to a recurring transfer.
 hourly_speed = false
 baseline_hour = 3 # Pi local start time.
 baseline_window_min = 30
@@ -63,13 +68,15 @@ role = "service"
 url = "http://192.0.2.20:8082/health.txt"
 expected_body = "ok"
 
-# Enable after putting a 2 MiB or larger file on an independent bench HTTP process.
+# Uncomment [speed] to enable on-demand Cloudflare WAN tests on this interface.
+# Select provider = "custom" and set url to use a bench HTTP peer.
 # [speed]
-# url = "http://192.0.2.20:8082/speed.bin"
+# provider = "cloudflare"
 # bytes = 2097152
+# upload_bytes = 1048576 # Cloudflare upload size; a custom upload also needs upload_url.
 # timeout_s = 8
 # min_mbps = 10
 # cooldown_s = 300
-# max_tests_per_day = 12 # Shared rolling 24-hour cap, including hourly and daily tests.
+# max_tests_per_day = 30 # Shared rolling 24-hour cap, including hourly and daily tests.
 # confirmations = 2
 # automatic = false # Only run speed tests requested with request-speed.

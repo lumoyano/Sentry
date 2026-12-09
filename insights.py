@@ -123,7 +123,7 @@ def _recent_speed(db, now, speed, configuration_id):
     if speed is None:
         return None
     row = db.execute(
-        "SELECT completed_at,payload FROM diagnostics WHERE run_speed=1 AND kind NOT IN ('baseline','baseline_snapshot') "
+        "SELECT completed_at,payload FROM diagnostics WHERE run_speed=1 AND kind NOT IN ('baseline','baseline_snapshot','daily_speed') "
         'AND started_at>? AND completed_at>? AND completed_at<=? '
         "AND json_extract(payload, '$.speed.complete')=1 AND json_extract(payload, '$.speed.bytes')=? AND " +
         SAME_CONFIGURATION + ' ORDER BY completed_at DESC,id DESC LIMIT 1',

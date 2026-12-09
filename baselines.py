@@ -98,7 +98,8 @@ def evaluate(db, settings, window):
     slots = max(1, int((end - start) / settings['interval_s']))
     rows = db.execute('SELECT observed_at,payload FROM samples WHERE observed_at>=? AND observed_at<? '
                       'ORDER BY observed_at,id LIMIT ?', (start, end, slots + 20)).fetchall()
-    intervals = {name['name']: name.get('interval_s', settings['interval_s']) for name in settings['endpoints']}
+    endpoints = settings.get('collection_targets', settings['endpoints']) if settings.get('regular_checks', True) else ()
+    intervals = {endpoint['name']: endpoint.get('interval_s', settings['interval_s']) for endpoint in endpoints}
     if settings['interface']:
         intervals[link_key(settings)] = settings['interval_s']
     readings = {name: defaultdict(list) for name in intervals}

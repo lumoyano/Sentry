@@ -56,7 +56,8 @@ def connect(path, read_only=False):
     return db
 
 
-def initialize(path, exempt_targets=(), interval=5, active_targets=None, *, hourly_targets=None):
+def initialize(path, exempt_targets=(), interval=5, active_targets=None, *,
+               hourly_targets=None, disabled_targets=(), speed_enabled=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as db, db:
         db.executescript(SCHEMA)
@@ -69,7 +70,11 @@ def initialize(path, exempt_targets=(), interval=5, active_targets=None, *, hour
         db.execute('DELETE FROM latest_checks')
         db.execute("UPDATE diagnostics SET kind=kind || '_interrupted', slot=slot || ':' || id "
                    "WHERE kind IN ('baseline','baseline_snapshot') AND completed_at IS NULL")
+        _interrupt_scheduled_diagnostics(db)
         db.execute("UPDATE incidents SET coverage = 'incomplete' WHERE ended_at IS NULL")
+        if not speed_enabled:
+            db.execute("UPDATE incidents SET ended_at=max(started_at,?),recovery=? WHERE kind='slow_speed' "
+                       "AND ended_at IS NULL", (time.time(), json.dumps({'closure_reason': 'check_disabled'})))
         if exempt_targets or active_targets is not None or hourly_targets is not None:
             active = db.execute("SELECT * FROM incidents WHERE kind IN ('unreachable','hourly_http') "
                                 "AND ended_at IS NULL").fetchall()
@@ -78,7 +83,7 @@ def initialize(path, exempt_targets=(), interval=5, active_targets=None, *, hour
                 if row['target'] in exempt_targets:
                     reason = 'incident_policy_disabled'
                 elif configured is not None and row['target'] not in configured:
-                    reason = 'target_removed'
+                    reason = 'check_disabled' if row['target'] in disabled_targets else 'target_removed'
                 else:
                     continue
                 _close(db, row['id'], max(row['started_at'], time.time()), json.dumps({'closure_reason': reason}))
@@ -130,8 +135,9 @@ def _report(incident):
         if path and path['route']:
             lines.append(f"- {label} path ({path['observation']} observation at {path['observed_at']}): {route_text(path['route'])}")
     if incident['closure_reason']:
-        reason = ('this target was removed from the configuration' if incident['closure_reason'] == 'target_removed'
-                  else 'incident tracking was disabled for this target')
+        reason = {'target_removed': 'this target was removed from the configuration',
+                  'check_disabled': 'this check was disabled'}.get(incident['closure_reason'],
+                                                                  'incident tracking was disabled for this target')
         lines.append(f'- Closed because {reason}. Recovery time is unknown.')
     elif incident['coverage'] == 'incomplete' or incident.get('collection_gaps'):
         lines.append('- Evidence span includes an observation gap. Outage duration is unknown.')
@@ -278,7 +284,15 @@ def has_diagnostic(db, kind, slot):
     return db.execute('SELECT 1 FROM diagnostics WHERE kind=? AND slot=?', (kind, slot)).fetchone() is not None
 
 
+def _interrupt_scheduled_diagnostics(db):
+    # Keep slot IDs so resuming Sentry cannot repeat an interrupted scheduled transfer.
+    payload = json.dumps({'speed': None, 'speed_skip_reason': 'collector_interrupted'})
+    db.execute("UPDATE diagnostics SET completed_at=?,payload=? WHERE completed_at IS NULL "
+               "AND kind IN ('hourly','hourly_speed','daily_speed')", (time.time(), payload))
+
+
 def abort_diagnostics(db):
+    _interrupt_scheduled_diagnostics(db)
     db.execute("UPDATE diagnostics SET kind=kind || '_aborted', slot=slot || ':' || id "
                "WHERE completed_at IS NULL AND kind NOT GLOB '*_aborted' AND kind NOT GLOB '*_interrupted'")
 
@@ -357,7 +371,7 @@ def status(db, now, stale_seconds, endpoints, configuration_id=None):
     stale = latest is None or not 0 <= now - latest['observed_at'] < stale_seconds
     open_count = db.execute('SELECT count(*) FROM incidents WHERE ended_at IS NULL').fetchone()[0]
     speed_row = db.execute('SELECT completed_at,payload FROM diagnostics WHERE run_speed=1 '
-                           'AND completed_at IS NOT NULL ORDER BY id DESC LIMIT 1').fetchone()
+                           "AND completed_at IS NOT NULL AND json_type(payload,'$.speed')='object' ORDER BY id DESC LIMIT 1").fetchone()
     speed = ({'observed_at': utc(speed_row['completed_at']), **json.loads(speed_row['payload'])['speed']}
              if speed_row else None)
     checks = sample['checks'] if sample else {}

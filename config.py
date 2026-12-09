@@ -5,7 +5,11 @@ import ipaddress
 import json
 import re
 import tomllib
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
+
+
+CLOUDFLARE = 'https://speed.cloudflare.com'
+CHECK_SWITCHES = ('regular_checks', 'hourly_checks', 'baseline_capture')
 
 
 def _number(mapping, key, default, low, high, kind):
@@ -54,7 +58,7 @@ def load(path, overrides=None):
         'database', 'interface', 'interval_s', 'probe_timeout_s', 'latency_threshold_ms',
         'failure_confirmations', 'recovery_confirmations', 'raw_retention_days',
         'hourly_interval_s', 'hourly_speed', 'baseline_hour', 'baseline_window_min', 'baseline_min_coverage',
-        'baseline_speed', 'endpoints', 'speed',
+        'baseline_speed', 'endpoints', 'speed', 'excluded_targets', *CHECK_SWITCHES,
         'connection_name', 'connection_medium', 'record_ssid', 'dns_server',
         'required_ipv4_subnet', 'allowed_ipv4_subnets', 'endpoints_file', 'endpoint_intervals', 'route_anchor',
     }
@@ -95,10 +99,13 @@ def load(path, overrides=None):
     database = raw.get('database', '.state/sentry.sqlite3')
     if not isinstance(database, str) or not database.strip():
         raise ValueError('database must be a file path')
-    if type(raw.get('hourly_speed', False)) is not bool:
-        raise ValueError('hourly_speed must be true or false')
-    if type(raw.get('baseline_speed', False)) is not bool:
-        raise ValueError('baseline_speed must be true or false')
+    for key in (*CHECK_SWITCHES, 'hourly_speed', 'baseline_speed'):
+        if key in raw and type(raw[key]) is not bool:
+            raise ValueError(f'{key} must be true or false')
+    excluded = raw.get('excluded_targets', [])
+    if (not isinstance(excluded, list) or len(excluded) > 64 or
+            any(not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', name) for name in excluded)):
+        raise ValueError('excluded_targets must be a list of target IDs')
     endpoints = raw.get('endpoints', [])
     if not isinstance(endpoints, list):
         raise ValueError('endpoints must be an array of tables')
@@ -176,36 +183,55 @@ def load(path, overrides=None):
     if speed is not None:
         if not isinstance(speed, dict) or set(speed) - {
             'url', 'bytes', 'timeout_s', 'min_mbps', 'cooldown_s', 'confirmations', 'max_tests_per_day', 'automatic',
-            'upload_url', 'upload_bytes',
+            'upload_url', 'upload_bytes', 'provider',
         }:
             raise ValueError('Invalid speed settings')
-        _validate_url(speed.get('url'), dns_server)
+        provider = speed.get('provider', 'custom' if 'url' in speed else 'cloudflare')
+        if provider not in ('cloudflare', 'custom'):
+            raise ValueError('Choose the Cloudflare or Custom speed provider')
+        size = _number(speed, 'bytes', 2 * 1024**2, 64 * 1024, 4 * 1024**2, (int,))
         upload = {}
-        if 'upload_url' in speed:
+        if provider == 'cloudflare':
+            if not interface:
+                raise ValueError('Cloudflare speed tests require a collection interface')
+            if {'url', 'upload_url'} & speed.keys():
+                raise ValueError('Use the Custom provider to enter speed URLs')
+            upload_size = _number(speed, 'upload_bytes', 1024**2, 64 * 1024, 4 * 1024**2, (int,))
+            download_url = f'{CLOUDFLARE}/__down?' + urlencode({'bytes': size})
+            upload = {'upload_url': f'{CLOUDFLARE}/__up?' + urlencode({'bytes': upload_size}),
+                      'upload_bytes': upload_size}
+        else:
+            download_url = speed.get('url')
+            _validate_url(download_url, dns_server)
+        if provider == 'custom' and 'upload_url' in speed:
             _validate_url(speed['upload_url'], dns_server)
             upload = {'upload_url': speed['upload_url'],
                       'upload_bytes': _number(speed, 'upload_bytes', 1024**2, 64 * 1024, 4 * 1024**2, (int,))}
-        elif 'upload_bytes' in speed:
+        elif provider == 'custom' and 'upload_bytes' in speed:
             raise ValueError('speed.upload_bytes requires an upload URL')
         if type(speed.get('automatic', True)) is not bool:
             raise ValueError('speed.automatic must be true or false')
+        legacy_custom = provider == 'custom' and 'provider' not in speed
         speed = {
-            'url': speed['url'], 'bytes': _number(speed, 'bytes', 2 * 1024**2, 64 * 1024, 4 * 1024**2, (int,)),
+            'provider': provider, 'url': download_url, 'bytes': size,
             'timeout_s': _number(speed, 'timeout_s', 8, 1, 30, (int, float)),
             'min_mbps': _number(speed, 'min_mbps', 10, 0.01, 10000, (int, float)),
             'cooldown_s': _number(speed, 'cooldown_s', 300, 30, 3600, (int,)),
-            'max_tests_per_day': _number(speed, 'max_tests_per_day', 12, 1, 48, (int,)),
+            'max_tests_per_day': _number(speed, 'max_tests_per_day', 12 if legacy_custom else 30, 1, 48, (int,)),
             'confirmations': _number(speed, 'confirmations', 2, 2, 10, (int,)),
-            'automatic': speed.get('automatic', True),
+            'automatic': speed.get('automatic', legacy_custom),
             **upload,
         }
     if (raw.get('hourly_speed') or raw.get('baseline_speed')) and speed is None:
-        raise ValueError('Scheduled speed measurements require a speed peer')
+        raise ValueError('Scheduled speed measurements require a speed provider')
+    active_endpoints = [endpoint for endpoint in endpoints if endpoint['name'] not in excluded]
     passive_endpoints = [{key: value for key, value in endpoint.items()
                          if not key.startswith('hourly_') and key not in ('incident_on_failure', 'label')}
-                         for endpoint in endpoints]
+                         for endpoint in active_endpoints]
     measurement_setup = {'interface': interface, 'endpoints': sorted(passive_endpoints, key=lambda endpoint: endpoint['name']),
                          'speed': {'url': speed['url'], 'bytes': speed['bytes']} if speed else None}
+    if not raw.get('regular_checks', True):
+        measurement_setup['regular_checks'] = False
     if speed and 'upload_url' in speed:
         measurement_setup['speed'].update(upload_url=speed['upload_url'], upload_bytes=speed['upload_bytes'])
     if dns_server:
@@ -213,7 +239,8 @@ def load(path, overrides=None):
     configuration_id = hashlib.sha256(json.dumps(measurement_setup, sort_keys=True).encode()).hexdigest()
     return {
         'database': (path.parent / database).resolve(), 'interface': interface, 'endpoints': endpoints,
-        'configuration_id': configuration_id,
+        'configuration_id': configuration_id, 'collection_targets': active_endpoints,
+        'excluded_targets': excluded, **{key: raw.get(key, True) for key in CHECK_SWITCHES},
         'connection_name': connection_name, 'connection_medium': medium, 'record_ssid': raw.get('record_ssid', False),
         'dns_server': dns_server, 'required_ipv4_subnet': required_subnet, 'allowed_ipv4_subnets': allowed_subnets,
         'route_anchor': route_anchor,

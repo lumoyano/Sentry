@@ -26,7 +26,8 @@ MAX_BODY = 64 * 1024
 SETTINGS = {'connection_name', 'record_ssid', 'connection_medium', 'dns_server', 'interval_s', 'probe_timeout_s',
             'latency_threshold_ms', 'failure_confirmations', 'recovery_confirmations', 'raw_retention_days',
             'hourly_interval_s', 'hourly_speed', 'baseline_hour', 'baseline_window_min', 'baseline_min_coverage',
-            'baseline_speed', 'speed', 'route_anchor', 'allowed_ipv4_subnets', 'required_ipv4_subnet', 'endpoint_intervals'}
+            'baseline_speed', 'speed', 'excluded_targets', *config.CHECK_SWITCHES, 'route_anchor',
+            'allowed_ipv4_subnets', 'required_ipv4_subnet', 'endpoint_intervals'}
 IMMUTABLE = ('database', 'interface', 'endpoints_file')
 RESET_PRESERVE = ('database', 'interface', 'raw_retention_days')
 
@@ -165,6 +166,7 @@ class Console:
                            for item in config.read_toml(details['path']).get('endpoints', [])}
                 profiles.append({'id': key, 'name': settings['connection_name'], 'service': self.service_state(key),
                                  'speed_configured': bool(settings['speed']),
+                                 'speed_provider': (settings['speed'] or {}).get('provider'),
                                  'targets': [{**item, 'interval_s': item.get('interval_s', settings['interval_s']),
                                               'document': sources.get(item['name'], key)} for item in settings['endpoints']]})
             operating = self.roles.snapshot() if self.roles else None
@@ -348,7 +350,7 @@ class Console:
             return {'message': f'{action.capitalize()} requested for {settings["connection_name"]}.'}
         if action == 'speed':
             queued = self.request_speed(settings)
-            return {'message': 'Speed request is queued. Review results in Diagnostics.' if queued else
+            return {'message': 'Speed request is queued. Review results in Logs.' if queued else
                                'A speed request is already queued.'}
         if action == 'baseline':
             minutes = body.get('minutes', settings['baseline_window_min'])
@@ -357,7 +359,7 @@ class Console:
             if type(minutes) is not int or not 10 <= minutes <= 60 or type(fresh) is not bool or type(speed) is not bool:
                 raise ValueError('Use a baseline window from 10 to 60 minutes')
             queued = baselines.queue(settings, minutes, fresh, speed)
-            return {'message': 'Baseline request is queued. Review results in Diagnostics.' if queued else
+            return {'message': 'Baseline request is queued. Review results in Logs.' if queued else
                                'A baseline request is already queued.'}
         raise ValueError('Unknown action')
 
