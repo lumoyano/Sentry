@@ -592,10 +592,42 @@ class Desktop:
 
     def connections(self, connections, _profile, _data):
         records = list(connections.items())
-        self.table(('Profile', 'Interface', 'Status', 'IPv4 address', 'Last observation (UTC)'),
-                   [(item['connection']['name'], key, item['status'], ', '.join(item['connection'].get('ipv4') or []),
-                     item.get('last_sample_at')) for key, item in records],
-                   open_row=lambda index: self.show_event('Connection data', records[index][1], records[index][0]))
+        operating = (self.workspace or {}).get('operating')
+        if operating:
+            profiles = {entry['id']: entry for entry in self.workspace['profiles']}
+
+            def open_connection(index):
+                key, item = records[index]
+                profile = profiles[key]
+                details = {**item, 'role': profile['role'], 'current_ipv4': profile['addresses'],
+                           'current_link': profile['link'], 'collector_service': profile['service']}
+                self.show_event('Connection data', details, key)
+
+            self.table(('Profile', 'Interface', 'Role', 'Link', 'Collector', 'Current IPv4'),
+                       [(item['connection']['name'], key, (profiles[key]['role'] or '').title(),
+                         profiles[key]['link']['reason'] or 'up', profiles[key]['service']['state'],
+                         ', '.join(profiles[key]['addresses'])) for key, item in records],
+                       open_row=open_connection)
+            self.tool('Interface roles…', lambda: self.edit_roles(operating['roles']))
+            if operating['error']:
+                self.status.set(operating['error'])
+        else:
+            self.table(('Profile', 'Interface', 'Status', 'IPv4 address', 'Last observation (UTC)'),
+                       [(item['connection']['name'], key, item['status'], ', '.join(item['connection'].get('ipv4') or []),
+                         item.get('last_sample_at')) for key, item in records],
+                       open_row=lambda index: self.show_event('Connection data', records[index][1], records[index][0]))
+
+    def edit_roles(self, roles):
+        editor = Editor(self, 'Interface roles')
+        for key, label in (('eth0', 'Ethernet'), ('wlan0', 'Wi-Fi')):
+            editor.field(editor.body, label, key, roles[key].title(), choices=('Sentry', 'Admin', 'Portable'))
+        ttk.Label(editor.body, text='Use Ethernet when changing the Wi-Fi role. The Wi-Fi connection may drop.',
+                  wraplength=400).grid(column=0, columnspan=2, sticky='w', pady=4)
+
+        def save():
+            self.action('', 'roles', editor=editor, roles={key: value.lower() for key, value in editor.get().items()})
+
+        editor.finish('Apply roles', save)
 
     def paths(self, _connections, _profile, data):
         records = data['paths']['targets']
@@ -810,8 +842,9 @@ class Desktop:
         def speed_cells(record):
             entry, download = record
             upload = download.get('upload') or {}
+            state = 'aborted' if entry['kind'].endswith('_aborted') else 'pending'
             return (entry['completed_at'] or entry['started_at'], entry['kind'], destination_text(download),
-                    download.get('result', 'pending'), download.get('mbps'), upload.get('result'), upload.get('mbps'))
+                    download.get('result', state), download.get('mbps'), upload.get('result'), upload.get('mbps'))
 
         self.event_table(('When (UTC)', 'Kind', 'Download peer', 'Download result', 'Download (Mbps)',
                           'Upload result', 'Upload (Mbps)'), speed_records, speed_cells,
@@ -910,7 +943,7 @@ class Desktop:
 
     def restart_changed(self):
         profiles = [item['id'] for item in (self.workspace or {}).get('profiles', [])
-                    if item['id'] in self.pending and item['service']['available']]
+                    if item['id'] in self.pending and item['service']['available'] and item.get('role') in (None, 'sentry')]
 
         def restart(client):
             completed = []
@@ -934,7 +967,7 @@ class Desktop:
         if profiles:
             self.submit(restart, done)
         else:
-            self.status.set('Restart externally managed collectors from their terminal.')
+            self.status.set('No changed collectors are available to restart.')
 
     def files(self, _connections, _profile, _data):
         records = self.workspace['documents']

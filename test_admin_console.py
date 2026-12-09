@@ -3,7 +3,9 @@ import socket
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -103,6 +105,59 @@ class AdminConsoleTest(unittest.TestCase):
         self.assertEqual(self.request('/admin/api/save', {'document': 'inventory-1', 'revision': inventory['revision'],
                          'operation': 'remove-target', 'original_name': 'test_host'})[0], 400)
         self.assertEqual(self.inventory.read_text(), inventory['text'])
+
+    def test_supervised_roles_restore_and_abort_unfinished_diagnostics(self):
+        calls = []
+        active_wifi = 'Home Wi-Fi'
+        reject_hotspot = False
+
+        def run(*args, timeout=65):
+            nonlocal active_wifi
+            calls.append(args)
+            if args[:2] == ('nmcli', '-g'):
+                return active_wifi
+            if args[:5] == ('nmcli', '--wait', '15', 'connection', 'up'):
+                if reject_hotspot:
+                    raise ValueError('Hotspot unavailable')
+                active_wifi = 'Sentry Management'
+            if args[:5] == ('nmcli', '--wait', '15', 'connection', 'down'):
+                active_wifi = 'Home Wi-Fi'
+            return ''
+
+        wifi_unit, wired_unit = 'sentry@wifi.service', 'sentry@home-ethernet.service'
+        units = {'wlan0': wifi_unit, 'eth0': wired_unit}
+        with patch.object(admin_console.Console, '_unit', side_effect=units.get), patch('interface_roles._run', run):
+            def console():
+                return admin_console.Console([self.wifi, self.wired], monitor.queue_speed, manage_roles=True)
+
+            managed = console()
+            self.console.roles = managed.roles
+            self.assertEqual(self.request('/admin/api/workspace')[1]['operating']['roles'],
+                             {'eth0': 'sentry', 'wlan0': 'admin'})
+            self.assertEqual(active_wifi, 'Sentry Management')
+            self.assertIn(('systemctl', '--user', 'start', wired_unit), calls)
+            invalid = {'action': 'roles', 'roles': {'eth0': 'portable', 'wlan0': 'sentry'}}
+            self.assertEqual(self.request('/admin/api/action', invalid)[0], 400)
+            self.assertFalse((self.root / 'interface-roles.json').exists())
+
+            database = config.load(self.wired)['database']
+            with closing(storage.connect(database)) as db, db:
+                storage.begin_diagnostic(db, 'hourly', '1', 60, False)
+            active = {'eth0': 'portable', 'wlan0': 'admin'}
+            self.assertEqual(self.request('/admin/api/action', {'action': 'roles', 'roles': active})[0], 200)
+            self.assertEqual(calls[-2], ('systemctl', '--user', 'stop', wired_unit, wifi_unit))
+            self.assertEqual(self.request('/admin/api/action', {'profile': 'eth0', 'action': 'start'})[0], 400)
+            with closing(storage.connect(database)) as db:
+                self.assertEqual(storage.diagnostics(db, 1)[0]['kind'], 'hourly_aborted')
+            self.assertEqual(console().roles.snapshot(), {'roles': active, 'error': None})
+            both = {'eth0': 'sentry', 'wlan0': 'sentry'}
+            self.assertEqual(self.request('/admin/api/action', {'action': 'roles', 'roles': both})[0], 200)
+            self.assertEqual(active_wifi, 'Home Wi-Fi')
+            self.assertEqual(calls[-1], ('systemctl', '--user', 'start', wired_unit, wifi_unit))
+            reject_hotspot = True
+            self.assertEqual(self.request('/admin/api/action', {'action': 'roles', 'roles': active})[0], 400)
+            self.assertEqual(json.loads((self.root / 'interface-roles.json').read_text()), both)
+            self.assertEqual(calls[-1], ('systemctl', '--user', 'start', wired_unit, wifi_unit))
 
     def test_dashboard_has_independent_read_only_permissions_and_exact_origin(self):
         client = Client(self.port, self.console.token)

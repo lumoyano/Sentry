@@ -123,4 +123,16 @@ Use `--fresh` to start a new window at request time. Use `--speed` to request on
 
 ## Keep Sentry running on the Pi
 
-The supervised home deployment links `~/sentry-wifi/current` to a tested release and installs the units from `deploy/systemd/` in `~/.config/systemd/user/`. The units run as the existing Pi user. Enable user lingering for boot startup, then enable `sentry@wifi.service`, `sentry@home-ethernet.service`, and `sentry-api.service`. The API binds to loopback on port 8766. Existing configuration and SQLite state stay outside the release directory. Use `systemctl --user status sentry@wifi sentry@home-ethernet sentry-api` to check health and `journalctl --user -u sentry@wifi` to read logs.
+The supervised Pi deployment links `~/sentry-wifi/current` to a tested release and installs the units from `deploy/systemd/` in `~/.config/systemd/user/`. The units run as the Pi user. The API binds to loopback on port 8766. Existing configuration and SQLite state stay outside the release directory.
+
+### Prepare management access
+
+From the Pi's local console or an Ethernet SSH session, create a password-protected NetworkManager access point named **Sentry Management** on `wlan0`. Use `nmcli --ask device wifi hotspot ifname wlan0 con-name "Sentry Management" ssid Sentry` to create it, then set `connection.autoconnect no` on that profile. The Sentry service activates the hotspot when Wi-Fi has the Admin role. Keep a normal Wi-Fi client profile with autoconnect enabled for Wi-Fi monitoring. The hotspot command prints a generated password when invoked with `--show-secrets`. Keep that password private.
+
+Keep SSH enabled on the Pi. For direct Ethernet, enable IPv4 link-local addressing on the normal wired NetworkManager profile with `nmcli connection modify "<wired profile>" ipv4.link-local enabled` and reconnect the interface. This supplements DHCP for normal network use. Plug the Pi directly into the laptop, leave the laptop's wired adapter on automatic addressing, and connect to the Pi's link-local IPv4 address (169.254.x.x). Optional discovery can announce on `eth0` and `wlan0`. Confirm direct Ethernet access before relying on it to switch Wi-Fi roles.
+
+### Enable operating roles at boot
+
+Enable user lingering for the Pi account. Confirm that account can activate and deactivate the hotspot through NetworkManager from a noninteractive session. Install the updated units, run `systemctl --user daemon-reload`, and disable independent collector starts with `systemctl --user disable sentry@wifi.service sentry@home-ethernet.service`. Enable `sentry-api.service` for boot. The API service starts the collectors selected by the saved roles, with Ethernet monitoring and Wi-Fi hosting management on first boot.
+
+In the unlocked desktop console, open **Monitoring → Connections → Interface roles**. Switch Wi-Fi roles from an Ethernet management connection. Choosing Portable reserves the interface and stops Sentry collectors. Portable assessments will use that selection when the session workflow is available. Unfinished collector diagnostics appear in diagnostic history as aborted. The previous selection is reapplied at restart. Use `systemctl --user status sentry@wifi sentry@home-ethernet sentry-api` to check health.

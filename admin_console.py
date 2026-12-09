@@ -14,7 +14,10 @@ from urllib.parse import urlsplit
 
 import baselines
 import config
+import probes
+import telemetry
 from dashboard_feed import Feed
+from interface_roles import InterfaceRoles
 
 
 MAX_BODY = 64 * 1024
@@ -104,7 +107,7 @@ def _atomic_write(path, text):
 
 
 class Console:
-    def __init__(self, paths, request_speed):
+    def __init__(self, paths, request_speed, *, manage_roles=False):
         self.paths = {config.load(path)['interface'] or 'system': path.resolve() for path in paths}
         self.profiles = {key: config.load(path) for key, path in self.paths.items()}
         self.default = next(iter(self.paths))
@@ -112,6 +115,12 @@ class Console:
         self.request_speed = request_speed
         self.lock = threading.RLock()
         self.dashboard = None
+        self.roles = None
+        if manage_roles:
+            self.roles = InterfaceRoles(self.paths[self.default].parent / 'interface-roles.json',
+                                        {key: self._unit(key) for key in self.paths},
+                                        {key: profile['database'] for key, profile in self.profiles.items()},
+                                        _atomic_write)
 
     def start_dashboard(self, handler):
         self.dashboard = Feed(self.paths[self.default].parent, handler, _atomic_write)
@@ -138,7 +147,14 @@ class Console:
                                  'speed_configured': bool(settings['speed']),
                                  'targets': [{**item, 'interval_s': item.get('interval_s', settings['interval_s']),
                                               'document': sources.get(item['name'], key)} for item in settings['endpoints']]})
-            return {'profiles': profiles, 'default': self.default,
+            operating = self.roles.snapshot() if self.roles else None
+            if operating:
+                for profile in profiles:
+                    key = profile['id']
+                    profile['role'] = operating['roles'].get(key)
+                    profile['addresses'] = telemetry.interface_ipv4(key)
+                    profile['link'] = probes.carrier(key)
+            return {'profiles': profiles, 'default': self.default, 'operating': operating,
                     'documents': [{'id': key, 'name': doc['path'].name, 'kind': doc['kind'], 'profiles': doc['profiles']}
                                   for key, doc in documents.items()]}
 
@@ -235,9 +251,18 @@ class Console:
                 'state': properties.get('ActiveState', 'external')}
 
     def action(self, body):
+        with self.lock:
+            return self._action(body)
+
+    def _action(self, body):
         key, action = body.get('profile'), body.get('action')
+        if action == 'roles' and self.roles:
+            self.roles.configure(body.get('roles'))
+            return {'message': 'Interface roles saved.'}
         if key not in self.profiles:
             raise ValueError('Unknown profile')
+        if self.roles and action in ('start', 'restart', 'speed', 'baseline') and self.roles.roles.get(key) != 'sentry':
+            raise ValueError('Set this interface to Sentry before requesting collector work')
         settings = self.profiles[key]
         if action in ('start', 'stop', 'restart'):
             service = self.service_state(key)

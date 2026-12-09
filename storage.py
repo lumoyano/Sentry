@@ -274,6 +274,11 @@ def has_diagnostic(db, kind, slot):
     return db.execute('SELECT 1 FROM diagnostics WHERE kind=? AND slot=?', (kind, slot)).fetchone() is not None
 
 
+def abort_diagnostics(db):
+    db.execute("UPDATE diagnostics SET kind=kind || '_aborted', slot=slot || ':' || id "
+               "WHERE completed_at IS NULL AND kind NOT GLOB '*_aborted' AND kind!='baseline_interrupted'")
+
+
 def last_speed(db):
     return db.execute('SELECT MAX(started_at) FROM diagnostics WHERE run_speed=1').fetchone()[0]
 

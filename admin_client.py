@@ -10,7 +10,7 @@ class Client:
         self.port = port
         self.token = token
 
-    def request(self, path, body=None, *, text=False):
+    def request(self, path, body=None, *, text=False, timeout=6):
         headers = {}
         if self.token:
             headers['Authorization'] = 'Bearer ' + self.token
@@ -18,7 +18,7 @@ class Client:
         if body is not None:
             data = json.dumps(body, allow_nan=False).encode()
             headers.update({'Content-Type': 'application/json', 'Origin': f'http://127.0.0.1:{self.port}'})
-        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=6)
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
             conn.request('GET' if body is None else 'POST', path, body=data, headers=headers)
             response = conn.getresponse()
@@ -31,7 +31,8 @@ class Client:
         return raw if text else json.loads(raw)
 
     def admin(self, name, body=None):
-        return self.request('/admin/api/' + name, body)
+        changing_roles = name == 'action' and body and body.get('action') == 'roles'
+        return self.request('/admin/api/' + name, body, timeout=310 if changing_roles else 6)
 
     def document(self, name):
         return self.admin('document?' + urlencode({'id': name}))

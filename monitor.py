@@ -636,6 +636,7 @@ def main():
     serve.add_argument('--port', type=int, default=8765)
     serve.add_argument('--include', type=Path, action='append', default=[], help='also expose this connection config')
     serve.add_argument('--admin', action='store_true', help='enable the authenticated desktop administration API')
+    serve.add_argument('--manage-roles', action='store_true', help='manage the supervised Pi interface roles')
     options = parser.parse_args()
     try:
         if options.command == 'announce-admin':
@@ -675,7 +676,10 @@ def main():
             baselines.queue(settings, minutes, options.fresh, options.speed)
         else:
             included = [config.load(path) for path in options.include]
-            console = admin_console.Console([options.config, *options.include], queue_speed) if options.admin else None
+            if options.manage_roles and not options.admin:
+                raise ValueError('--manage-roles requires --admin')
+            console = admin_console.Console([options.config, *options.include], queue_speed,
+                                          manage_roles=options.manage_roles) if options.admin else None
             handler = api_handler(settings, included, console)
             with ThreadingHTTPServer(('127.0.0.1', options.port), handler) as server:
                 if console:
