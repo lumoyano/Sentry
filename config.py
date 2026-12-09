@@ -110,8 +110,8 @@ def load(path, overrides=None):
         if set(inventory) != {'endpoints'} or not isinstance(inventory['endpoints'], list):
             raise ValueError('endpoints_file must contain only [[endpoints]] entries')
         endpoints = [*endpoints, *inventory['endpoints']]
-    if not 1 <= len(endpoints) <= 64:
-        raise ValueError('Configure 1–64 endpoints')
+    if len(endpoints) > 64 or not endpoints and raw.get('endpoints') != []:
+        raise ValueError('Configure 1–64 endpoints or set endpoints = [] for an empty profile')
     interval = _number(raw, 'interval_s', 5, 1, 60, (int,))
     interval_overrides = raw.get('endpoint_intervals', {})
     if not isinstance(interval_overrides, dict):

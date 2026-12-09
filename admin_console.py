@@ -26,6 +26,7 @@ SETTINGS = {'connection_name', 'record_ssid', 'connection_medium', 'dns_server',
             'hourly_interval_s', 'hourly_speed', 'baseline_hour', 'baseline_window_min', 'baseline_min_coverage',
             'baseline_speed', 'speed', 'route_anchor', 'allowed_ipv4_subnets', 'required_ipv4_subnet', 'endpoint_intervals'}
 IMMUTABLE = ('database', 'interface', 'endpoints_file')
+RESET_PRESERVE = ('database', 'interface', 'raw_retention_days')
 
 
 class Conflict(ValueError):
@@ -79,7 +80,8 @@ def _table(values):
 
 
 def _render_toml(settings):
-    body = _table({key: value for key, value in settings.items() if key not in ('speed', 'endpoints', 'endpoint_intervals')})
+    body = _table({key: value for key, value in settings.items()
+                   if key not in ('speed', 'endpoint_intervals') and (key != 'endpoints' or not value)})
     for target in settings.get('endpoints', []):
         body += '\n[[endpoints]]\n' + _table(target)
     for section in ('speed', 'endpoint_intervals'):
@@ -233,6 +235,46 @@ class Console:
             return {'message': 'Saved. Restart the affected collectors to use the new settings.',
                     'affected_profiles': doc['profiles']}
 
+    def reset_configuration(self, body):
+        if body.get('confirm') is not True:
+            raise ValueError('Confirm the configuration reset')
+        originals = {path: path.read_text(encoding='utf-8') for path in self.paths.values()}
+        replacements = {}
+        for path in originals:
+            values = config.read_toml(path, originals)
+            defaults = {key: values[key] for key in RESET_PRESERVE if key in values}
+            defaults['endpoints'] = []
+            if defaults != values:
+                replacements[path] = _render_toml(defaults)
+        loaded = {key: config.load(path, {**originals, **replacements}) for key, path in self.paths.items()}
+        written = []
+        try:
+            for path, original in originals.items():
+                if path.read_text(encoding='utf-8') != original:
+                    raise Conflict('The configuration changed on disk. Review it before resetting.')
+                if path in replacements:
+                    _atomic_write(path, replacements[path])
+                    written.append(path)
+        except (ValueError, OSError):
+            restore_failed = []
+            for path in reversed(written):
+                try:
+                    if path.read_text(encoding='utf-8') == replacements[path]:
+                        _atomic_write(path, originals[path])
+                    else:
+                        restore_failed.append(path.name)
+                except OSError:
+                    restore_failed.append(path.name)
+            if restore_failed:
+                self.profiles = {key: config.load(path) for key, path in self.paths.items()}
+                raise ValueError('Reset could not restore these files: ' + ', '.join(restore_failed))
+            raise
+        self.profiles = loaded
+        affected = [key for key, path in self.paths.items() if path in replacements]
+        message = ('Configuration reset. Restart the affected collectors to apply it.'
+                   if affected else 'Configuration already uses defaults.')
+        return {'message': message, 'affected_profiles': affected}
+
     def _unit(self, key):
         stem = self.paths[key].stem
         return f'sentry@{stem}.service' if stem in ('wifi', 'home-ethernet') and shutil.which('systemctl') else None
@@ -256,6 +298,8 @@ class Console:
 
     def _action(self, body):
         key, action = body.get('profile'), body.get('action')
+        if action == 'reset-configuration':
+            return self.reset_configuration(body)
         if action == 'roles' and self.roles:
             self.roles.configure(body.get('roles'))
             return {'message': 'Interface roles saved.'}

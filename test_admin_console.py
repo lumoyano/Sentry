@@ -106,6 +106,64 @@ class AdminConsoleTest(unittest.TestCase):
                          'operation': 'remove-target', 'original_name': 'test_host'})[0], 400)
         self.assertEqual(self.inventory.read_text(), inventory['text'])
 
+    def test_config_reset_keeps_history_and_access_and_supports_an_empty_profile(self):
+        inventory_text = self.inventory.read_text()
+        token_file = admin_console.token_path(self.wifi)
+        token = token_file.read_text()
+        document = self.request('/admin/api/document?id=wlan0')[1]
+        settings = {'document': 'wlan0', 'revision': document['revision'], 'operation': 'settings',
+                    'values': {'connection_name': 'Edited Wi-Fi', 'interval_s': 20, 'raw_retention_days': 30,
+                               'speed': {'url': 'http://192.0.2.4/speed'}}}
+        self.assertEqual(self.request('/admin/api/save', settings)[0], 200)
+        database = self.console.profiles['wlan0']['database']
+        with closing(storage.connect(database)) as db, db:
+            storage.begin_diagnostic(db, 'hourly', '1', 60, False)
+
+        reset = {'action': 'reset-configuration', 'confirm': True}
+        self.assertEqual(self.request('/admin/api/action', reset, auth=False)[0], 401)
+        self.assertEqual(self.request('/admin/api/action', reset, origin='http://evil.invalid')[0], 403)
+        self.assertEqual(self.request('/admin/api/action', {**reset, 'confirm': 1})[0], 400)
+        self.assertEqual(config.load(self.wifi)['interval_s'], 20)
+        dashboard = self.console.dashboard.snapshot()
+
+        status, response, _ = self.request('/admin/api/action', reset)
+        self.assertEqual(status, 200)
+        self.assertCountEqual(response['affected_profiles'], ('wlan0', 'eth0'))
+        self.assertEqual(self.request('/admin/api/action', reset)[1]['affected_profiles'], [])
+        self.assertEqual(self.request('/admin/api/workspace')[0], 200)
+        self.assertEqual(self.request('/v1/diagnostics?profile=wlan0')[1]['diagnostics'][0]['kind'], 'hourly')
+        self.assertEqual(config.load(self.wifi)['database'], database)
+        self.assertEqual(config.load(self.wifi)['raw_retention_days'], 30)
+        self.assertEqual(config.load(self.wifi)['connection_name'], 'wlan0')
+        self.assertIsNone(config.load(self.wifi)['speed'])
+        self.assertEqual(config.load(self.wired)['endpoints'], [])
+        self.assertEqual(self.inventory.read_text(), inventory_text)
+        self.assertEqual(token_file.read_text(), token)
+        self.assertEqual(self.console.dashboard.snapshot(), dashboard)
+
+        document = self.request('/admin/api/document?id=eth0')[1]
+        add_target = {'document': 'eth0', 'revision': document['revision'], 'operation': 'target',
+                      'target': {'name': 'new_host', 'role': 'host', 'ping': '192.0.2.5'}}
+        self.assertEqual(self.request('/admin/api/save', add_target)[0], 200)
+        self.assertEqual(config.load(self.wired)['endpoints'][0]['name'], 'new_host')
+
+    def test_config_reset_rolls_back_if_a_profile_cannot_be_written(self):
+        originals = {path: path.read_bytes() for path in (self.wifi, self.wired)}
+        write = admin_console._atomic_write
+
+        def fail_wired(path, content):
+            if path == self.wired:
+                raise OSError('Wired profile is unavailable')
+            write(path, content)
+
+        with patch('admin_console._atomic_write', side_effect=fail_wired):
+            code, response, _ = self.request('/admin/api/action', {'action': 'reset-configuration', 'confirm': True})
+        self.assertEqual(code, 400)
+        self.assertIn('Wired profile is unavailable', response['error'])
+        for path, original in originals.items():
+            self.assertEqual(path.read_bytes(), original)
+        self.assertTrue(self.console.profiles['wlan0']['endpoints'])
+
     def test_supervised_roles_restore_and_abort_unfinished_diagnostics(self):
         calls = []
         active_wifi = 'Home Wi-Fi'

@@ -882,6 +882,7 @@ class Desktop:
         def done(result):
             if action in ('start', 'restart'):
                 self.pending.discard(key)
+            self.pending.update(result.get('affected_profiles', ()))
             if editor and editor.window.winfo_exists():
                 editor.window.destroy()
             self.refresh(result['message'])
@@ -975,6 +976,17 @@ class Desktop:
         selected = self.table(('File', 'Type', 'Profiles'), [(item['name'], item['kind'], ', '.join(item['profiles']))
                                                              for item in records], open_row=edit)
         self.tool('Edit TOML…', lambda: edit(selected()) if selected() is not None else None, bool(records))
+        self.tool('Reset Sentry configuration…', self.reset_configuration)
+
+    def reset_configuration(self):
+        confirmed = messagebox.askyesno(
+            'Reset Sentry configuration',
+            'Reset monitoring settings for all profiles? This clears configured targets and speed peers, '
+            'and disconnects shared target inventories from the profiles.\n\n'
+            'Saved history, retention, inventory files, credentials, and management access are kept.',
+            parent=self.root, default=messagebox.NO)
+        if confirmed:
+            self.action('', 'reset-configuration', confirm=True)
 
     def edit_file(self, document):
         editor = Editor(self, f"Edit configuration — {document['id']}")
