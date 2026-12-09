@@ -105,6 +105,38 @@ def _event_label(key):
     return label[:1].upper() + label[1:] + (f' ({unit})' if unit else '')
 
 
+def _diagnostic_kind(entry):
+    kind = entry['kind'].removesuffix('_aborted').removesuffix('_interrupted')
+    if kind == 'baseline':
+        return 'Manual baseline' if (entry.get('measurements') or {}).get('kind') == 'manual' else 'Overnight reference'
+    labels = {'baseline_snapshot': 'Daily snapshot', 'hourly': 'Hourly', 'manual': 'On demand', 'triggered': 'Automatic'}
+    return labels.get(kind, _event_label(kind))
+
+
+def _speed_reason(reason):
+    labels = {'speed_cooldown': 'Speed-test cooldown', 'speed_budget_exhausted': '24-hour speed-test budget used',
+              'no_speed_peer': 'No speed peer configured', 'outside_configured_subnet': 'Outside the configured subnet',
+              'carrier_not_ready': 'Link unavailable', 'baseline_snapshot_missed': 'Daily snapshot missed'}
+    return labels.get(reason, _event_label(reason))
+
+
+def _incident_check_type(incident, reading, path):
+    match incident['kind']:
+        case 'hourly_http':
+            return 'Hourly HTTP'
+        case 'slow_speed':
+            return 'Speed test'
+        case 'unreachable':
+            if incident['target'] in ('ethernet', 'wifi'):
+                return 'Link'
+            target = reading.get('destination') or path.get('destination') or ''
+            if target.startswith(('http://', 'https://')) or reading.get('http_status') is not None:
+                return 'Regular HTTP'
+            return 'Ping' if target else 'Reachability'
+        case kind:
+            return _event_label(kind)
+
+
 def _event_value(key, value):
     if value is None:
         return 'Not recorded'
@@ -990,41 +1022,81 @@ class Desktop:
                 name = item.get('label') or key
                 label = f'{name} · {destination}' if destination else name
                 details.append(f"{label} · {item['result']}")
-            return entry['started_at'], entry['kind'], entry['completed_at'], ' | '.join(details)
+            return entry['started_at'], _diagnostic_kind(entry), entry['completed_at'], ' | '.join(details)
 
         self.event_table(('Started (UTC)', 'Kind', 'Completed (UTC)', 'Applications'), periodic['diagnostics'], diagnostic_cells,
                          title='Diagnostic run data', parent=tab_for('Diagnostic runs'))
 
         def baseline_cells(entry):
-            item = entry['measurements']
+            item = entry.get('measurements') or {}
+            if entry['kind'].startswith('baseline_snapshot'):
+                state = 'Captured' if entry['completed_at'] else (
+                    'Aborted' if entry['kind'].endswith(('_aborted', '_interrupted')) else 'Pending')
+                start = item.get('observed_at') or entry['started_at']
+                through, rounds = None, None
+            else:
+                state = _event_label(item.get('state', 'unavailable'))
+                if (item.get('snapshot') or {}).get('state') == 'missed':
+                    state += ' · snapshot missed'
+                start, through = item.get('from'), item.get('through')
+                rounds = f"{item.get('rounds', 0)}/{item.get('expected_rounds', 0)}"
+                if 'snapshot' in item:
+                    # Current daily transfers belong to the snapshot, while older references may have their own.
+                    item = {}
             measurement = item.get('speed') or {}
             upload = measurement.get('upload') or {}
-            speed_result = measurement.get('result') or item.get('speed_skip_reason')
-            return (item.get('kind'), item.get('from'), item.get('through'), item.get('state'),
-                    f"{item.get('rounds', 0)}/{item.get('expected_rounds', 0)}", measurement.get('mbps'),
-                    upload.get('mbps'),
-                    speed_result.replace('_', ' ') if speed_result else None)
+            reason = measurement.get('reason') or item.get('speed_skip_reason') or measurement.get('result')
+            return (_diagnostic_kind(entry), start, through, state, rounds,
+                    measurement.get('mbps'), upload.get('mbps'), _speed_reason(reason) if reason else None)
 
         baseline_tab = tab_for('Baselines')
-        self.event_table(('Kind', 'From (UTC)', 'Through (UTC)', 'Status', 'Rounds', 'Download (Mbps)', 'Upload (Mbps)', 'Download result'),
-                         [entry for entry in baseline['recent'] if entry.get('measurements')], baseline_cells,
+        snapshots = [entry for entry in periodic['diagnostics'] if entry['kind'].startswith('baseline_snapshot')]
+        references = [entry for entry in baseline['recent'] if entry.get('measurements')]
+        baseline_records = sorted(snapshots + references, key=lambda entry: entry['started_at'], reverse=True)
+        self.event_table(('Kind', 'From / captured (UTC)', 'Through (UTC)', 'Status', 'Rounds',
+                          'Download (Mbps)', 'Upload (Mbps)', 'Speed result / reason'),
+                         baseline_records, baseline_cells,
                          title='Baseline data', parent=baseline_tab)
         if baseline['queued']:
             ttk.Label(baseline_tab, text='A baseline is queued.').pack(anchor='w', padx=4)
 
         speed_tab = tab_for('Speed tests')
-        speed_records = [(entry, item) for entry in speed['tests']
-                         if (item := (entry.get('measurements') or {}).get('speed', {})) is not None]
-        def speed_cells(record):
-            entry, download = record
-            upload = download.get('upload') or {}
-            state = 'aborted' if entry['kind'].endswith('_aborted') else 'pending'
-            return (entry['completed_at'] or entry['started_at'], entry['kind'], destination_text(download),
-                    download.get('result', state), download.get('mbps'), upload.get('result'), upload.get('mbps'))
+        speed_records = {entry['id']: entry for entry in speed['tests']}
+        for entry in periodic['diagnostics']:
+            item = entry.get('measurements') or {}
+            reason = item.get('speed_skip_reason')
+            if (item.get('kind') != 'daily' and reason
+                    and reason not in ('hourly_speed_disabled', 'baseline_speed_disabled', 'passive_baseline')):
+                speed_records.setdefault(entry['id'], entry)
 
-        self.event_table(('When (UTC)', 'Kind', 'Download peer', 'Download result', 'Download (Mbps)',
-                          'Upload result', 'Upload (Mbps)'), speed_records, speed_cells,
-                         title='Speed test data', parent=speed_tab, payload=lambda pair: pair[0])
+        def speed_cells(entry):
+            item = entry.get('measurements') or {}
+            download = item.get('speed') or {}
+            upload = download.get('upload') or {}
+            if download:
+                state = _event_label(download['result'])
+            elif item.get('speed_skip_reason'):
+                state = 'Skipped'
+            elif entry['kind'].endswith(('_aborted', '_interrupted')):
+                state = 'Aborted'
+            else:
+                state = 'No result' if entry['completed_at'] else 'Pending'
+            reason = download.get('reason') or item.get('speed_skip_reason')
+            detail = _speed_reason(reason) if reason else None
+            if not detail and (upload_reason := upload.get('reason')):
+                detail = f'Upload · {_speed_reason(upload_reason)}'
+            if targets := item.get('trigger_endpoints'):
+                trigger = 'High latency on ' + ', '.join(targets)
+                detail = f'{trigger} · {detail}' if detail else trigger
+            elif not detail and entry['kind'] == 'triggered' and entry['completed_at']:
+                detail = 'Follow-up speed measurement'
+            return (entry['completed_at'] or entry['started_at'], _diagnostic_kind(entry), state,
+                    detail, destination_text(download), download.get('mbps'), upload.get('result'), upload.get('mbps'))
+
+        self.event_table(('When (UTC)', 'Kind', 'Result', 'Reason / trigger', 'Download peer', 'Download (Mbps)',
+                          'Upload result', 'Upload (Mbps)'),
+                         sorted(speed_records.values(), key=lambda entry: entry['started_at'], reverse=True), speed_cells,
+                         title='Speed test data', parent=speed_tab)
         if speed['enabled']:
             ttk.Label(speed_tab, text=f"Attempts in 24 hours: {speed['budget']['used']}/{speed['budget']['limit']}").pack(anchor='w', padx=4)
             if schedules := speed.get('scheduled'):
@@ -1138,10 +1210,11 @@ class Desktop:
             opening = item['opening'] or {}
             reading = (opening.get('first') or {}).get('reading') or {}
             path = item.get('opening_path') or evidence_path(opening) or {}
-            return (item['id'], reading.get('label') or item['target'], destination_text(path),
+            return (item['id'], reading.get('label') or item['target'], _incident_check_type(item, reading, path),
+                    destination_text(path),
                     route_text(path.get('route')), item['status'], item['started_at'], item['ended_at'], item.get('coverage'))
 
-        selected = self.event_table(('ID', 'Target', 'Destination', 'Opening path', 'State', 'Start (UTC)',
+        selected = self.event_table(('ID', 'Target', 'Check type', 'Destination', 'Opening path', 'State', 'Start (UTC)',
                                      'End (UTC)', 'Coverage'), records, cells, title='Incident data')
         self.tool('Save report…', lambda: self.export_incident(records[selected()]) if selected() is not None else None,
                   bool(records))

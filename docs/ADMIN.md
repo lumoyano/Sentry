@@ -63,7 +63,7 @@ Double-click a connection, path, regular check, diagnostic run, baseline, speed 
 
 Regular checks and Target paths show each name with its destination. Incidents show the destination and the recorded opening path. Open an incident to review its opening and recovery routes separately, including the interface, source IPv4, and any next hop. A route marked unavailable has no matching recorded route evidence. HTTP destinations omit URL query parameters in result data.
 
-Under **Monitoring → Sampling and thresholds → Properties… → Speed tests**, set the download peer and enable the hourly and daily baseline options. The latency-triggered option controls extra transfers. The **Speed tests** tab shows which schedules are enabled, and the **Baselines** tab shows download results or skip reasons.
+Under **Monitoring → Sampling and thresholds → Properties… → Speed tests**, set the download peer and enable the hourly and daily baseline options. The latency-triggered option controls extra transfers. In **Diagnostics and baselines**, the **Baselines** tab lists the one-time daily snapshot separately from the overnight reference built from regular readings. **Speed tests** shows the schedule or request type, trigger targets, and recorded skip or failure reasons. In **Incidents**, the **Check type** column distinguishes regular pings, hourly HTTP checks, and other check types.
 
 ## 3. Run a portable assessment
 
