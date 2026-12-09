@@ -2,6 +2,7 @@ import json
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -14,6 +15,8 @@ from admin_client import Client
 import baselines
 import config
 import monitor
+import portable
+import probes
 import storage
 
 
@@ -186,7 +189,9 @@ class AdminConsoleTest(unittest.TestCase):
         units = {'wlan0': wifi_unit, 'eth0': wired_unit}
         with patch.object(admin_console.Console, '_unit', side_effect=units.get), patch('interface_roles._run', run):
             def console():
-                return admin_console.Console([self.wifi, self.wired], monitor.queue_speed, manage_roles=True)
+                result = admin_console.Console([self.wifi, self.wired], monitor.queue_speed, manage_roles=True)
+                self.addCleanup(result.close)
+                return result
 
             managed = console()
             self.console.roles = managed.roles
@@ -216,6 +221,75 @@ class AdminConsoleTest(unittest.TestCase):
             self.assertEqual(self.request('/admin/api/action', {'action': 'roles', 'roles': active})[0], 400)
             self.assertEqual(json.loads((self.root / 'interface-roles.json').read_text()), both)
             self.assertEqual(calls[-1], ('systemctl', '--user', 'start', wired_unit, wifi_unit))
+
+    def test_portable_records_connection_partial_results_and_manual_script(self):
+        link_up = threading.Event()
+        probe_started, release_probe = threading.Event(), threading.Event()
+        profile = self.console.profiles['eth0']
+        profile['endpoints'].append({'name': 'other', 'ping': '192.0.2.4', 'role': 'host'})
+        sessions = self.console.portable = portable.Sessions(self.root, lambda: self.console.profiles)
+
+        def carrier(_interface):
+            return probes.result('pass') if link_up.is_set() else probes.result('fail', 'carrier_down')
+
+        def check(endpoint, *_args):
+            if endpoint['name'] == 'other':
+                probe_started.set()
+                release_probe.wait(3)
+            return probes.result('pass', latency_ms=1)
+
+        def wait_for(condition):
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                if condition():
+                    return
+                time.sleep(.01)
+            self.fail('Portable state did not arrive')
+
+        def data():
+            return self.request('/admin/api/portable')[1]
+
+        facts = {'link': {'carrier': probes.result('pass'), 'addresses': ['192.0.2.2/24'],
+                          'gateway_ipv4': '192.0.2.1', 'dns_servers': [], 'lldp': {'neighbors': []}}}
+        script = {'state': 'complete', 'exit_status': 0, 'output': 'link facts', 'truncated': False}
+        with (patch('portable.POLL_SECONDS', .015), patch('probes.carrier', carrier),
+              patch('network_check.run', return_value=facts), patch('probes.check', side_effect=check) as probe,
+              patch.object(sessions, '_script_available', return_value=True),
+              patch('portable_script.run', return_value=script) as bash):
+            try:
+                sessions.select('eth0')
+                self.assertEqual(self.request('/admin/api/portable', auth=False)[0], 401)
+                link_up.set()
+                # The session starts and persists before any admin read.
+                wait_for(lambda: sessions.history()['sessions'] and not sessions.history()['running'])
+                first = data()['sessions'][0]['id']
+                probe.assert_not_called()
+                bash.assert_not_called()
+                action = {'action': 'portable-script', 'id': first}
+                self.assertEqual(self.request('/admin/api/action', action, auth=False)[0], 401)
+                self.assertEqual(self.request('/admin/api/action', action)[0], 200)
+                wait_for(lambda: not sessions.history()['running'])
+                self.assertEqual(self.request(f'/admin/api/portable/report?id={first}')[1]['script'], script)
+                self.assertEqual(self.request('/admin/api/action', action)[0], 400)
+
+                self.assertEqual(self.request('/admin/api/action', {'action': 'portable-run', 'include_targets': True})[0], 200)
+                self.assertTrue(probe_started.wait(3))
+                second = data()['current_id']
+                self.assertIn('test_host', self.request(f'/admin/api/portable/report?id={second}')[1]['checks'])
+                link_up.clear()
+                wait_for(lambda: not sessions.history()['connected'])
+                release_probe.set()
+                wait_for(lambda: not sessions.history()['running'])
+                partial = self.request(f'/admin/api/portable/report?id={second}')[1]
+                self.assertEqual((partial['state'], partial['reason']), ('aborted', 'carrier_down'))
+                link_up.set()
+                wait_for(lambda: sessions.history()['current_id'] not in (None, second))
+            finally:
+                release_probe.set()
+                sessions.select(None)
+        reopened = portable.Sessions(self.root, lambda: self.console.profiles)
+        self.assertEqual(reopened.report(first)['script']['output'], 'link facts')
+        self.assertEqual(reopened.report(second)['state'], 'aborted')
 
     def test_dashboard_has_independent_read_only_permissions_and_exact_origin(self):
         client = Client(self.port, self.console.token)

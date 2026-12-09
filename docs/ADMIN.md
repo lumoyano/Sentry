@@ -61,7 +61,15 @@ Regular checks and Target paths show each name with its destination. Incidents s
 
 Under **Monitoring → Sampling and thresholds → Properties… → Speed tests**, set the download peer and enable the hourly and daily baseline options. The latency-triggered option controls extra transfers. The **Speed tests** tab shows which schedules are enabled, and the **Baselines** tab shows download results or skip reasons.
 
-## 3. Publish dashboard data
+## 3. Run a portable assessment
+
+Assign the test interface to **Portable** and the other interface to **Admin** under **Monitoring → Connections → Interface roles**. Plug Ethernet into the test jack or join the test Wi-Fi using the Pi's configured client profile. Open **Operations → Portable sessions** over the admin connection. Each new link starts an assessment and records IPv4 prefixes, gateway, DNS, and available switch and port advertisements. Sentry waits briefly for IPv4 and records if it saw only a link-local address or no address.
+
+The list updates while the link is connected. **Run again** starts another facts-only assessment. **Run with targets** also checks the selected interface's configured hosts and HTTP paths. **Stop**, switching modes, or losing the test link during a run saves the partial assessment as aborted. You can close the desktop app and retrieve the saved session later. Open a session to view or save JSON and readable text. Sessions live in `.portable/sessions.sqlite3` beside the Pi's primary profile.
+
+To add a trusted local Bash diagnostic, install a regular file named `portable-diagnostic.sh` next to the Pi's primary profile, owned by the service account or root and writable only by its owner. With the test link still connected and the assessment complete, click **Run Bash file**. The file runs once per assessment as the existing Sentry user, with `SENTRY_INTERFACE` and `SENTRY_SESSION_ID` available. Sentry saves up to 32 KiB of combined output and the exit status. The 20-second time limit, **Stop**, and test-link loss end the run. Connecting a cable starts only the built-in assessment.
+
+## 4. Publish dashboard data
 
 1. Open **Configuration → Dashboard data → Properties…** and check **Enable dashboard listener**.
 2. Choose `127.0.0.1` for a tunnel or reverse proxy. Choose the Pi's LAN address for direct access from that LAN. Keep port `8770` unless another port is needed.

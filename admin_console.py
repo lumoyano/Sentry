@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -14,10 +15,11 @@ from urllib.parse import urlsplit
 
 import baselines
 import config
+import portable
 import probes
 import telemetry
 from dashboard_feed import Feed
-from interface_roles import InterfaceRoles
+from interface_roles import InterfaceRoles, validate_roles
 
 
 MAX_BODY = 64 * 1024
@@ -118,11 +120,27 @@ class Console:
         self.lock = threading.RLock()
         self.dashboard = None
         self.roles = None
+        self.portable = None
         if manage_roles:
-            self.roles = InterfaceRoles(self.paths[self.default].parent / 'interface-roles.json',
+            directory = self.paths[self.default].parent
+            self.roles = InterfaceRoles(directory / 'interface-roles.json',
                                         {key: self._unit(key) for key in self.paths},
                                         {key: profile['database'] for key, profile in self.profiles.items()},
                                         _atomic_write)
+            self.portable = portable.Sessions(directory, lambda: self.profiles)
+            if self.roles.applied:
+                self.portable.select(self._portable_interface(self.roles.roles))
+
+    @staticmethod
+    def _portable_interface(roles):
+        return next((key for key, role in roles.items() if role == 'portable'), None)
+
+    def close(self):
+        with self.lock:
+            if self.portable:
+                self.portable.select(None, reason='service_stopped')
+            if self.dashboard:
+                self.dashboard.close()
 
     def start_dashboard(self, handler):
         self.dashboard = Feed(self.paths[self.default].parent, handler, _atomic_write)
@@ -301,8 +319,19 @@ class Console:
         if action == 'reset-configuration':
             return self.reset_configuration(body)
         if action == 'roles' and self.roles:
-            self.roles.configure(body.get('roles'))
+            roles = validate_roles(body.get('roles'))
+            current = self._portable_interface(self.roles.roles)
+            selected = self._portable_interface(roles)
+            if self.portable and current != selected:
+                self.portable.select(None)
+            try:
+                self.roles.configure(roles)
+            finally:
+                if self.portable:
+                    self.portable.select(self._portable_interface(self.roles.roles) if self.roles.applied else None)
             return {'message': 'Interface roles saved.'}
+        if action in ('portable-run', 'portable-stop', 'portable-script') and self.portable:
+            return self.portable.action(action, body)
         if key not in self.profiles:
             raise ValueError('Unknown profile')
         if self.roles and action in ('start', 'restart', 'speed', 'baseline') and self.roles.roles.get(key) != 'sentry':
@@ -351,6 +380,14 @@ class Console:
                 payload = self.document(query.get('id', [''])[0])
             elif method == 'GET' and path == '/admin/api/dashboard' and self.dashboard:
                 payload = self.dashboard.snapshot()
+            elif method == 'GET' and self.portable and path in ('/admin/api/portable', '/admin/api/portable/report'):
+                detail = path.endswith('/report')
+                values = query.get('id' if detail else 'before', [])
+                identifier = int(values[0]) if values else None
+                if len(values) > 1 or (detail and identifier is None) or (
+                        identifier is not None and not 1 <= identifier < 2**63):
+                    raise ValueError('Invalid portable assessment ID')
+                payload = self.portable.report(identifier) if detail else self.portable.history(identifier)
             elif method == 'POST' and path in ('/admin/api/save', '/admin/api/action', '/admin/api/dashboard'):
                 if handler.headers.get('Origin') != 'http://' + authority:
                     handler.send_payload(403, {'error': 'Use the control panel on this origin'})
@@ -374,7 +411,7 @@ class Console:
         except Conflict as exc:
             handler.send_payload(409, {'error': str(exc)})
             return
-        except (TypeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        except (TypeError, ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
             handler.send_payload(400, {'error': str(exc)})
             return
         handler.send_payload(200, payload)

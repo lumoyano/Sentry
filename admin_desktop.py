@@ -20,7 +20,7 @@ SETUP_GUIDE = Path(__file__).resolve().parent / 'docs' / 'ADMIN.md'
 
 PAGES = {
     'Monitoring': ('Connections', 'Target paths', 'Monitored targets', 'Sampling and thresholds'),
-    'Operations': ('Diagnostics and baselines', 'Incidents', 'Collection gaps', 'Collector services'),
+    'Operations': ('Diagnostics and baselines', 'Incidents', 'Collection gaps', 'Portable sessions', 'Collector services'),
     'Configuration': ('Configuration files', 'Dashboard data'),
 }
 
@@ -178,6 +178,9 @@ class Desktop:
         self.busy = False
         self.completed = queue.Queue()
         self.setup_window = None
+        self.portable_before = None
+        self.portable_snapshot = None
+        self.portable_selected = None
         root.title('Sentry Administration')
         root.geometry('1060x660')
         root.minsize(760, 460)
@@ -233,6 +236,7 @@ class Desktop:
         root.bind('<F1>', lambda _event: self.show_setup())
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.after(40, self.receive)
+        root.after(2000, self.poll_portable)
         root.after_idle(self.refresh)
 
     def show_setup(self):
@@ -276,6 +280,7 @@ class Desktop:
         self.tunnel = tunnel
         self.port = tunnel.port if tunnel else self.local_port
         self.token, self.profile, self.workspace = '', '', None
+        self.portable_before = self.portable_snapshot = None
         self.pending.clear()
         self.refresh()
 
@@ -362,12 +367,13 @@ class Desktop:
         editor.window.bind('<Escape>', cancel)
         host.focus_set()
 
-    def submit(self, job, then, *, editor=None, token=None):
+    def submit(self, job, then, *, editor=None, token=None, quiet=False):
         if self.busy:
             return
         self.busy = True
         client = Client(self.port, self.token if token is None else token)
-        self.status.set('Working…')
+        if not quiet:
+            self.status.set('Working…')
         if editor:
             editor.error.set('Working…')
 
@@ -375,15 +381,15 @@ class Desktop:
             try:
                 data = job(client)
             except (ValueError, OSError, http.client.HTTPException) as exc:
-                self.completed.put((then, editor, None, str(exc) or 'Connection to Sentry failed'))
+                self.completed.put((then, editor, None, str(exc) or 'Connection to Sentry failed', quiet))
             else:
-                self.completed.put((then, editor, data, None))
+                self.completed.put((then, editor, data, None, quiet))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def receive(self):
         try:
-            then, editor, data, error = self.completed.get_nowait()
+            then, editor, data, error, quiet = self.completed.get_nowait()
         except queue.Empty:
             pass
         else:
@@ -394,7 +400,8 @@ class Desktop:
                     if editor and editor.window.winfo_exists():
                         editor.error.set(error)
                 else:
-                    self.status.set('Ready')
+                    if not quiet:
+                        self.status.set('Ready')
                     then(data)
             finally:
                 self.root.after(50, self.receive)
@@ -439,11 +446,12 @@ class Desktop:
         connection = f'{self.tunnel.host} via SSH' if self.tunnel else f'127.0.0.1:{self.port}'
         self.access_text.set(connection + '  |  ' + ('Unlocked' if self.token else 'Read-only'))
         self.apply.state(['!disabled' if self.token and self.pending else 'disabled'])
-        self.submit(lambda client: self.fetch(client, page, selected),
+        before = self.portable_before
+        self.submit(lambda client: self.fetch(client, page, selected, before),
                     lambda result: self.display(page, selected, result, message))
 
     @staticmethod
-    def fetch(client, page, profile):
+    def fetch(client, page, profile, portable_before=None):
         connections = client.request('/v1/connections')['profiles']
         workspace = client.admin('workspace') if client.token else None
         key = profile if profile in connections else next(iter(connections), '')
@@ -453,6 +461,9 @@ class Desktop:
                 for name in paths.get(page, ())}
         if client.token and page == 'Dashboard data':
             data['dashboard'] = client.admin('dashboard')
+        if page == 'Portable sessions' and (workspace or {}).get('operating'):
+            suffix = '?' + urlencode({'before': portable_before}) if portable_before is not None else ''
+            data['portable'] = client.admin('portable' + suffix)
         return connections, workspace, key, data
 
     def display(self, page, selected, result, message):
@@ -468,9 +479,9 @@ class Desktop:
         views = {'Connections': self.connections, 'Target paths': self.paths, 'Monitored targets': self.targets,
                  'Sampling and thresholds': self.settings, 'Diagnostics and baselines': self.diagnostics,
                  'Incidents': self.incidents, 'Collection gaps': self.gaps, 'Collector services': self.services,
-                 'Configuration files': self.files, 'Dashboard data': self.dashboard}
+                 'Configuration files': self.files, 'Dashboard data': self.dashboard, 'Portable sessions': self.portable_view}
         if page in ('Monitored targets', 'Sampling and thresholds', 'Collector services', 'Configuration files',
-                    'Dashboard data') and not self.workspace:
+                    'Dashboard data', 'Portable sessions') and not self.workspace:
             ttk.Label(self.content, text='Unlock administration to open these settings.').grid(sticky='nw')
         else:
             views[page](connections, profile, data)
@@ -483,7 +494,7 @@ class Desktop:
         if not enabled:
             button.state(['disabled'])
 
-    def table(self, columns, rows, *, parent=None, open_row=None):
+    def table(self, columns, rows, *, parent=None, open_row=None, initial=0):
         parent = parent if parent is not None else self.content
         frame = ttk.Frame(parent)
         frame.pack(fill='both', expand=True) if parent is not self.content else frame.grid(sticky='nsew')
@@ -505,8 +516,9 @@ class Desktop:
         for index, line in enumerate(rows):
             grid.insert('', 'end', str(index), values=tuple(_shown(item) for item in line))
         if rows:
-            grid.selection_set('0')
-            grid.focus('0')
+            grid.selection_set(str(initial))
+            grid.focus(str(initial))
+            grid.see(str(initial))
 
         def selected():
             items = grid.selection()
@@ -528,9 +540,12 @@ class Desktop:
         return self.table(columns, [cells(record) for record in records], parent=parent,
                           open_row=lambda index: self.show_event(title, detail(records[index]), profile))
 
-    def show_event(self, title, record, profile=None):
+    def show_event(self, title, record, profile=None, *, export_name=None):
         payload = {'profile': profile, 'data': record} if profile else record
         encoded = json.dumps(payload, indent=2, ensure_ascii=False)
+        script_output = (record.get('script') or {}).get('output') if export_name else None
+        if script_output is not None:
+            payload = {**record, 'script': {**record['script'], 'output': 'See Bash output'}}
         rows = list(_event_rows(payload))
         window = tk.Toplevel(self.root)
         window.title(title)
@@ -577,16 +592,37 @@ class Desktop:
         view.insert('1.0', encoded)
         view.configure(state='disabled')
         scroll(raw, view)
+        if script_output is not None:
+            output_tab = tab('Bash output')
+            output = tk.Text(output_tab, wrap='none', font='TkFixedFont', padx=8, pady=6)
+            output.insert('1.0', script_output)
+            output.configure(state='disabled')
+            scroll(output_tab, output)
         buttons = ttk.Frame(window, padding=8)
         buttons.grid(row=1, sticky='ew')
         ttk.Button(buttons, text='Close', command=window.destroy).pack(side='right')
         ttk.Button(buttons, text='Copy JSON', command=lambda: self.copy(encoded, 'Event JSON copied')).pack(side='right', padx=6)
 
-        def copy_readable():
+        def readable_text():
             lines = [f"{'  ' * depth}{label}" + (f' — {value}' if value else '') for depth, label, value, _group in rows]
-            self.copy('\n'.join(lines), 'Readable event data copied')
+            if script_output is not None:
+                lines.extend(('', 'Bash output', script_output))
+            return '\n'.join(lines)
 
-        ttk.Button(buttons, text='Copy readable text', command=copy_readable).pack(side='right')
+        ttk.Button(buttons, text='Copy readable text',
+                   command=lambda: self.copy(readable_text(), 'Readable event data copied')).pack(side='right')
+        if export_name:
+            def save(extension, content):
+                path = filedialog.asksaveasfilename(parent=window, defaultextension=extension,
+                                                    initialfile=export_name + extension)
+                if path:
+                    try:
+                        Path(path).write_text(content, encoding='utf-8')
+                    except OSError as exc:
+                        messagebox.showerror('Could not save assessment', str(exc), parent=window)
+
+            ttk.Button(buttons, text='Save JSON…', command=lambda: save('.json', encoded)).pack(side='left')
+            ttk.Button(buttons, text='Save text…', command=lambda: save('.txt', readable_text())).pack(side='left', padx=6)
         window.bind('<Escape>', lambda _event: window.destroy())
         tree.focus_set()
 
@@ -888,6 +924,72 @@ class Desktop:
             self.refresh(result['message'])
 
         self.submit(lambda client: client.admin('action', {'profile': key, 'action': action, **options}), done, editor=editor)
+
+    def poll_portable(self):
+        self.root.after(2000, self.poll_portable)
+        if (self.page != 'Portable sessions' or not self.token or self.portable_before is not None
+                or self.portable_snapshot is None):
+            return
+
+        def show(data):
+            if (self.page != 'Portable sessions' or not self.token or self.portable_before is not None
+                    or self.portable_snapshot is None or data == self.portable_snapshot):
+                return
+            selected = self.portable_selected()
+            records = self.portable_snapshot['sessions']
+            identifier = records[selected]['id'] if selected is not None else None
+            for widget in (*self.actions.winfo_children(), *self.content.winfo_children()):
+                widget.destroy()
+            self.portable_view(None, None, {'portable': data}, selected_id=identifier)
+
+        self.submit(lambda client: client.admin('portable'), show, quiet=True)
+
+    def portable_view(self, _connections, _profile, data, *, selected_id=None):
+        self.portable_snapshot = session_data = data.get('portable')
+        if session_data is None:
+            ttk.Label(self.content, text='Portable sessions require the supervised Pi deployment.').grid(sticky='nw')
+            return
+        records = session_data['sessions']
+        pane = ttk.Frame(self.content)
+        pane.grid(sticky='nsew')
+        interface = session_data['interface']
+        connected, running = session_data['connected'], session_data['running']
+        if interface:
+            label = f'{interface} · ' + ('Assessing' if running else 'Connected' if connected else 'Waiting for test link')
+        else:
+            label = 'Assign an interface to Portable under Monitoring → Connections.'
+        ttk.Label(pane, text=session_data['error'] or label).pack(anchor='w', pady=(0, 6))
+
+        def open_session(index):
+            identifier = records[index]['id']
+            self.submit(lambda client: client.admin('portable/report?' + urlencode({'id': identifier})),
+                        lambda report: self.show_event(f'Portable assessment {identifier}', report,
+                                                       export_name=f'portable-{identifier}'))
+
+        def cells(record):
+            link = (record.get('facts') or {}).get('link', {})
+            state = record['stage'] if record['state'] == 'running' else record['state']
+            return (record['started_at'], record['interface'], state.replace('_', ' ').title(),
+                    ', '.join(link.get('addresses', [])), link.get('gateway_ipv4'), record['check_count'])
+
+        initial = next((index for index, record in enumerate(records) if record['id'] == selected_id), 0)
+        self.portable_selected = self.table(('Started (UTC)', 'Interface', 'Progress', 'IPv4 / subnet', 'Gateway', 'Checks'),
+                                            [cells(record) for record in records], parent=pane, open_row=open_session,
+                                            initial=initial)
+
+        def page(before):
+            self.portable_before = before
+            self.refresh()
+
+        self.tool('Run again', lambda: self.action('', 'portable-run'), connected and not running)
+        self.tool('Run with targets', lambda: self.action('', 'portable-run', include_targets=True), connected and not running)
+        self.tool('Stop', lambda: self.action('', 'portable-stop'), running)
+        self.tool('Run Bash file', lambda: self.action('', 'portable-script', id=session_data['current_id']),
+                  session_data['can_run_script'] and connected and not running)
+        if self.portable_before is not None:
+            self.tool('Latest', lambda: page(None))
+        if session_data['before'] is not None:
+            self.tool('Older', lambda: page(session_data['before']))
 
     def incidents(self, _connections, _profile, data):
         records = data['incidents']['incidents']

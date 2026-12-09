@@ -13,7 +13,7 @@ HOTSPOT = 'Sentry Management'
 ROLES = ('sentry', 'admin', 'portable')
 
 
-def _validate(roles):
+def validate_roles(roles):
     if not isinstance(roles, dict) or set(roles) != set(DEFAULT) or any(
             role not in ROLES for role in roles.values()):
         raise ValueError('Choose a role for Ethernet and Wi-Fi')
@@ -36,11 +36,12 @@ class InterfaceRoles:
         self.path, self.units, self.databases, self.write = path, units, databases, write
         self.roles = dict(DEFAULT)
         self.error = None
+        self.applied = False
         if set(units) != set(DEFAULT) or not all(units.values()):
             self.error = 'Role management requires the supervised eth0 and wlan0 profiles'
             return
         try:
-            self.roles = _validate(json.loads(path.read_text(encoding='utf-8')))
+            self.roles = validate_roles(json.loads(path.read_text(encoding='utf-8')))
         except FileNotFoundError:
             pass
         except ValueError as exc:
@@ -50,6 +51,8 @@ class InterfaceRoles:
             self._apply(self.roles)
         except (ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
             self.error = str(exc)
+        else:
+            self.applied = True
 
     def _apply(self, roles):
         inactive = [key for key, role in roles.items() if role != 'sentry']
@@ -69,7 +72,7 @@ class InterfaceRoles:
             _run('systemctl', '--user', 'start', *monitoring)
 
     def configure(self, roles):
-        _validate(roles)
+        validate_roles(roles)
         if set(self.units) != set(DEFAULT) or not all(self.units.values()):
             raise ValueError(self.error)
         previous = self.roles
@@ -78,12 +81,16 @@ class InterfaceRoles:
             self.write(self.path, json.dumps(roles, indent=2) + '\n')
         except (ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
             self.error = str(exc)
+            self.applied = False
             try:
                 self._apply(previous)
             except (ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as rollback:
                 self.error += f'. Could not restore the previous roles: {rollback}'
+            else:
+                self.applied = True
             raise ValueError(self.error) from exc
         self.roles, self.error = roles, None
+        self.applied = True
 
     def snapshot(self):
         return {'roles': self.roles, 'error': self.error}

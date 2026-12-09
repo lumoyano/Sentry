@@ -239,8 +239,8 @@ def run(interface, target=None, *, port=None, dns_server=None, trace=False, expe
     host = target
     expected = _expected_values(expect_subnet, expect_gateway, expect_vlan, expect_http_status)
     if target is None:
-        if not expected or trace or port is not None or dns_server is not None:
-            raise ValueError('Supply a destination or run a link-only check with an expectation')
+        if trace or port is not None or dns_server is not None:
+            raise ValueError('Supply a destination for a trace, port check, or DNS override')
     elif '://' in target and not trace:
         config._validate_url(target, None, require_dns=False)
         if port is not None:

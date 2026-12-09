@@ -650,7 +650,7 @@ def main():
     announcement.add_argument('--ssh-user', default=getpass.getuser())
     announcement.add_argument('--ssh-port', type=int, default=22)
     announcement.add_argument('--api-port', type=int, default=8766)
-    check = subcommands.add_parser('network-check', help='check link expectations or one destination on a selected interface')
+    check = subcommands.add_parser('network-check', help='read a link or test one destination on a selected interface')
     check.add_argument('--tcp-port', type=int, help='check one TCP port on a bare host instead of ping')
     check.add_argument('--expect-subnet', help='expected assigned IPv4 subnet in CIDR notation')
     check.add_argument('--expect-gateway', help='expected IPv4 default gateway')
@@ -739,13 +739,14 @@ def main():
             handler = api_handler(settings, included, console)
             with ThreadingHTTPServer(('127.0.0.1', options.port), handler) as server:
                 if console:
+                    signal.signal(signal.SIGTERM, _stop)
                     console.start_dashboard(handler)
                 try:
                     print(f'API listening at http://127.0.0.1:{server.server_port}/v1/status', flush=True)
                     server.serve_forever()
                 finally:
                     if console:
-                        console.dashboard.close()
+                        console.close()
     except KeyboardInterrupt:
         return
     except (ValueError, OSError, sqlite3.Error) as exc:
