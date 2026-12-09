@@ -10,11 +10,13 @@ import selectors
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from contextlib import ExitStack
 
 from admin_client import Client
+import telemetry
 
 
 GROUP = '239.255.77.76'
@@ -115,11 +117,16 @@ def _read_offer(data, sender, nonce):
 
 
 def _discovery_sources():
-    try:
-        info = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_DGRAM)
-    except OSError:
-        return []
-    addresses = dict.fromkeys(ipaddress.IPv4Address(item[4][0]) for item in info)
+    kernel = telemetry._ip_json('addr', 'show') if sys.platform.startswith('linux') else ()
+    local = [address['local'] for row in kernel for address in row.get('addr_info', [])
+             if address.get('family') == 'inet' and 'local' in address]
+    if not local:
+        try:
+            info = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_DGRAM)
+        except OSError:
+            return []
+        local = [item[4][0] for item in info]
+    addresses = dict.fromkeys(ipaddress.IPv4Address(item) for item in local)
     return [address for address in addresses
             if not (address.is_unspecified or address.is_loopback or address.is_link_local or address.is_multicast)][:8]
 

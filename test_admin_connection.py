@@ -8,8 +8,17 @@ import admin_connection as connection
 class AdminConnectionTest(unittest.TestCase):
     def test_discovery_checks_distinct_local_adapters_without_using_link_local(self):
         addresses = ['192.0.2.8', '169.254.1.5', '127.0.0.1', '192.0.2.8', '198.51.100.14']
-        with patch.object(connection.socket, 'getaddrinfo', return_value=[(None, None, None, None, (ip, 0)) for ip in addresses]):
+        with patch.object(connection.telemetry, '_ip_json', return_value=[]), \
+             patch.object(connection.socket, 'getaddrinfo', return_value=[(None, None, None, None, (ip, 0)) for ip in addresses]):
             self.assertEqual([str(ip) for ip in connection._discovery_sources()], ['192.0.2.8', '198.51.100.14'])
+
+    def test_linux_discovery_reads_assigned_interface_addresses(self):
+        with patch.object(connection.sys, 'platform', 'linux'), patch.object(connection.telemetry, '_ip_json', return_value=[
+            {'addr_info': [{'family': 'inet', 'local': '192.0.2.8'}, {'family': 'inet6', 'local': '::1'}]},
+        ]) as kernel, patch.object(connection.socket, 'getaddrinfo') as resolver:
+            self.assertEqual([str(ip) for ip in connection._discovery_sources()], ['192.0.2.8'])
+        kernel.assert_called_once_with('addr', 'show')
+        resolver.assert_not_called()
 
     def test_discovery_uses_sender_address_and_matches_the_query(self):
         body = {'nonce': 'abcd', 'name': 'Pi', 'user': 'operator', 'ssh_port': 22, 'api_port': 8766,
