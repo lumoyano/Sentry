@@ -4,36 +4,13 @@ Use the **ⓘ Setup** button in the upper-right corner or press **F1** to open t
 
 ## 1. Connect to the Pi
 
-Start the desktop app and choose **Connect…**. Enter the Pi’s IP address or DNS hostname and its SSH username. Keep SSH port `22` and Pi management API port `8766` unless the Pi uses different values. You can specify an SSH key file or use your OpenSSH defaults.
+Run **Sentry Admin Setup.exe** once on Windows. Open **Sentry Admin** from the Start menu. Choose **Find my Pi** for a local connection, or enter the Pi's address and username. **Advanced** contains the SSH and API ports, key-file picker, and adapter override. On future launches Admin reconnects to the saved Pi.
 
-On Windows, OpenSSH opens its own window for host-key verification, passwords, and key passphrases. Verify a new host key against the Pi before accepting it. Keep that SSH window open while using the connection. On Linux, the direct option uses existing noninteractive SSH credentials, such as an SSH agent. Sentry’s **Unlock** still uses the separate Sentry admin token.
+Compare a new device fingerprint with a trusted copy before approving it. On the Pi, you can read the usual Ed25519 fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Admin uses the Windows SSH agent or an existing key, and prompts inside the app for a key passphrase or the Pi SSH password if needed.
 
-If somebody already opened a local SSH tunnel, choose **Connect… → Use existing tunnel**. The desktop app uses the local port configured at startup. To open a tunnel yourself, run this in PowerShell and leave that terminal open. Replace `<pi-user>` and `<pi-wifi-ip>` with the Pi's SSH username and Wi-Fi address.
+The supervised Pi release can enable discovery at installation with `sh deploy/install-discovery.sh wlan0` or `sh deploy/install-discovery.sh wlan0 eth0`. Discovery replies on the chosen local networks. **Find my Pi** searches active Wi-Fi and Ethernet addresses, including direct IPv4 link-local Ethernet. If the network blocks discovery, enter the Pi address in the same window.
 
-```sh
-ssh -N -L 127.0.0.1:8766:127.0.0.1:8766 <pi-user>@<pi-wifi-ip>
-```
-
-Open another PowerShell window in the Sentry folder on the workstation to start the app.
-
-```powershell
-python admin_desktop.py
-```
-
-The app needs Python with Tk. Use `--port` if your local SSH tunnel listens on a port other than `8766`. The supervised Pi API uses `--admin`.
-
-### Discover the Pi on a LAN
-
-On the Pi, enable discovery for the interface you want to announce. This example runs it in the foreground on Wi-Fi. Use `eth0` for Ethernet. Override the printed device name and SSH/API connection details with `--name`, `--ssh-user`, `--ssh-port`, and `--api-port` if needed.
-
-```sh
-cd ~/sentry-wifi/current
-python3 monitor.py announce-admin --interface wlan0
-```
-
-For persistent discovery on a supervised Pi, copy `deploy/systemd/sentry-admin-discovery@.service` to `~/.config/systemd/user/`, run `systemctl --user daemon-reload`, and enable `sentry-admin-discovery@wlan0.service` with `systemctl --user enable --now`. Discovery is opt-in and the service replies only to local IPv4 multicast requests. The reply carries a device name and SSH connection details. SSH verifies the device independently before authentication.
-
-In the desktop app, choose **Connect… → Discover on LAN**, then select the device in **Discovered devices** to fill in the connection form. The app checks the workstation’s local IPv4 adapters. Enter a specific desktop IPv4 address to limit discovery to that adapter. Guest Wi-Fi, separate subnets, and networks that block multicast may require entering the Pi’s address manually.
+For source development, install `requirements-desktop.txt` and run `python admin_desktop.py`. The existing `--port` option connects to a local API port for bench testing or an externally managed connection.
 
 ## 2. Unlock and navigate
 
@@ -77,27 +54,19 @@ The **Current assessment** section identifies the assessment on the test link. I
 
 To add a trusted local Bash diagnostic, install a regular file named `portable-diagnostic.sh` next to the Pi's primary profile, owned by the service account or root and writable only by its owner. With the test link still connected and the assessment complete, click **Run Bash file**. The file runs once per assessment as the existing Sentry user, with `SENTRY_INTERFACE` and `SENTRY_SESSION_ID` available. Sentry saves up to 32 KiB of combined output and the exit status. The 20-second time limit, **Stop**, and test-link loss end the run. Connecting a cable starts only the built-in assessment.
 
-## 4. Publish dashboard data
+## 4. Open the dashboard from either Pi interface
 
-1. Open **Configuration → Dashboard data → Properties…** and check **Enable dashboard listener**.
-2. Choose `127.0.0.1` for a tunnel or reverse proxy. Choose the Pi's LAN address for direct access from that LAN. Keep port `8770` unless another port is needed.
-3. If a browser dashboard uses a different origin, enter its exact origin including the port when applicable, such as `https://dashboard.example` or `http://localhost:5173`.
-4. Click **Apply**. Use **Copy Sentry API URL** for clients that read the feed directly and **Copy data token** for the `Authorization: Bearer` header. Use **Grafana setup…** to open the import steps from this page.
+1. In Admin, unlock the Pi and open **Configuration → Dashboard data → Set up Grafana on this Pi…**. The installer needs 64-bit Raspberry Pi OS, about 1 GiB of free space, and internet access on the Pi for Grafana and Infinity. It runs as the existing supervised Pi user.
+2. When setup completes, copy the displayed temporary Grafana password. Use **Open via Wi-Fi** or **Open via Ethernet** and sign in as `admin`. Replace the temporary password in Grafana, then click **I signed in** in Admin to clear its bootstrap copy. Reopening setup before confirming sign-in recovers the same temporary password.
+3. Bookmark either URL. Both addresses open the same dashboard on port 3000 by default, and the dashboard keeps refreshing after Admin closes. **Test dashboard connection** checks both addresses from your workstation. Use these HTTP links on your trusted local networks.
+4. Use **Feed settings…** to configure the separate read-only Sentry API. The guided setup enables it on Pi loopback when it is off and uses the existing listener if already configured. If you change its address or replace its data token, run setup again to refresh the Grafana data source.
 
-The feed is read-only and uses a separate token from the admin console. **Apply** takes effect immediately. If the new address or port is unavailable, the previous listener keeps running. The Pi saves the choice in `dashboard-feed.json` beside the primary profile.
-
-For a dashboard on the workstation with a loopback listener, forward the feed port through SSH in its own terminal. The dashboard then uses `http://127.0.0.1:8770/v1/` on the workstation. Keep the existing management tunnel on port `8766`.
-
-```sh
-ssh -N -L 127.0.0.1:8770:127.0.0.1:8770 <pi-user>@<pi-wifi-ip>
-```
-
-For encrypted access, use SSH forwarding or an HTTPS reverse proxy in front of the loopback listener. To verify the feed, request `/v1/connections` with the data token. The response lists the connection profiles.
+The following manual import is available for an existing Grafana server. Its server must be able to reach the read-only feed.
 
 ### Import the network health dashboard
 
 1. Install the [Infinity data source](https://grafana.com/grafana/plugins/yesoreyeram-infinity-datasource/) on your Grafana server and create a data source named **Sentry JSON**. Use Grafana 12.4 or later with a compatible Infinity release.
-2. In the data source connection settings, set **Base URL** and **Allowed hosts** to the origin the Grafana **server** can reach, such as `http://127.0.0.1:8770` when the SSH tunnel terminates on the Grafana host. **Copy Grafana base URL** gives you the listener's origin without `/v1/`. If Grafana reaches the feed through a different address or HTTPS proxy, enter that origin instead. Infinity sends the requests from Grafana, so leave the feed's browser origin blank for this setup.
+2. In the data source connection settings, set **Base URL** and **Allowed hosts** to the origin the Grafana **server** can reach, such as `http://127.0.0.1:8770` when the SSH tunnel terminates on the Grafana host. Use **Copy Sentry API URL** and omit the `/v1/` suffix to get the listener's origin. If Grafana reaches the feed through a different address or HTTPS proxy, enter that origin instead. Infinity sends the requests from Grafana, so leave the feed's browser origin blank for this setup.
 3. Choose **Bearer token** authentication and paste the dashboard data token from Sentry. Select **Save & test**. The [Infinity connection settings](https://grafana.com/docs/plugins/yesoreyeram-infinity-datasource/latest/configure/) cover proxy and TLS settings.
 4. Select **Dashboards → New → Import** and upload [`sentry-network-health.json`](../dashboards/sentry-network-health.json). In the desktop admin app, **Copy import file path** gives you the path to paste into the file picker. Select **Sentry JSON** when prompted, then choose the interface and target. The dashboard refreshes every ten seconds by default. The baseline panels default to 30 days.
 
