@@ -12,7 +12,7 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from admin_client import Client
 from admin_connection import Tunnel, discover
@@ -21,6 +21,8 @@ from target_details import destination_text, display_destination, evidence_path,
 
 
 SETUP_GUIDE = Path(__file__).resolve().parent / 'docs' / 'ADMIN.md'
+GRAFANA_DASHBOARD = Path(__file__).resolve().parent / 'dashboards' / 'sentry-network-health.json'
+GRAFANA_SETUP_HEADING = 'Import the network health dashboard'
 
 PAGES = {
     'Monitoring': ('Connections', 'Target paths', 'Monitored targets', 'Sampling and thresholds'),
@@ -260,6 +262,7 @@ class Desktop:
         self.busy = False
         self.completed = queue.Queue()
         self.setup_window = None
+        self.setup_view = None
         self.portable_before = None
         self.portable_snapshot = None
         self.portable_selected = None
@@ -345,11 +348,16 @@ class Desktop:
         root.after(2000, self.poll_portable)
         root.after_idle(self.refresh)
 
-    def show_setup(self):
+    def show_setup(self, section=None):
+        def focus(view):
+            if section and (position := view.search(section, '1.0', exact=True, stopindex='end')):
+                view.yview(position)
+            view.focus_set()
+
         if self.setup_window is not None and self.setup_window.winfo_exists():
             self.setup_window.deiconify()
             self.setup_window.lift()
-            self.setup_window.focus_set()
+            focus(self.setup_view)
             return
         try:
             guide = SETUP_GUIDE.read_text(encoding='utf-8')
@@ -363,7 +371,7 @@ class Desktop:
         window.columnconfigure(0, weight=1)
         window.rowconfigure(0, weight=1)
 
-        view = tk.Text(window, wrap='word', padx=14, pady=10, font='TkDefaultFont', spacing2=3)
+        view = self.setup_view = tk.Text(window, wrap='word', padx=14, pady=10, font='TkDefaultFont', spacing2=3)
         view.grid(sticky='nsew', padx=(8, 0), pady=(8, 0))
         scroll = ttk.Scrollbar(window, command=view.yview)
         scroll.grid(row=0, column=1, sticky='ns', padx=(0, 8), pady=(8, 0))
@@ -371,7 +379,7 @@ class Desktop:
         _show_guide(view, guide)
         ttk.Button(window, text='Close', command=window.destroy).grid(row=1, columnspan=2, sticky='e', padx=8, pady=8)
         window.bind('<Escape>', lambda _event: window.destroy())
-        view.focus_set()
+        focus(view)
 
     def close(self):
         for tunnel in (self.pending_tunnel, self.tunnel):
@@ -1379,14 +1387,21 @@ class Desktop:
 
     def dashboard(self, _connections, _profile, data):
         feed = data['dashboard']
+        api_url = feed['url']
+        grafana_url = urlsplit(api_url)._replace(path='', query='', fragment='').geturl() if api_url else None
         self.table(('Property', 'Value'), [('Listener', 'Running' if feed['listening'] else 'Stopped'),
-                                            ('Data API URL', feed['url']), ('Bind address', feed['address']),
+                                            ('Grafana base URL', grafana_url), ('Sentry API URL', api_url),
+                                            ('Bind address', feed['address']),
                                             ('Port', feed['port']), ('Allowed browser origin', feed['origin']),
                                             ('Status detail', feed['error'])],
                    open_row=lambda _index: self.edit_dashboard(feed))
         self.tool('Properties…', lambda: self.edit_dashboard(feed))
-        self.tool('Copy URL', lambda: self.copy(feed['url'], 'Dashboard URL copied'), bool(feed['url']))
+        self.tool('Copy Grafana base URL', lambda: self.copy(grafana_url, 'Grafana base URL copied'), bool(grafana_url))
+        self.tool('Copy Sentry API URL', lambda: self.copy(api_url, 'Sentry API URL copied'), bool(api_url))
         self.tool('Copy data token', lambda: self.copy(feed['token'], 'Dashboard token copied'), bool(feed['token']))
+        self.tool('Grafana setup…', lambda: self.show_setup(GRAFANA_SETUP_HEADING))
+        self.tool('Copy import file path', lambda: self.copy(str(GRAFANA_DASHBOARD), 'Grafana import file path copied'),
+                  GRAFANA_DASHBOARD.is_file())
 
     def copy(self, text, message):
         self.root.clipboard_clear()

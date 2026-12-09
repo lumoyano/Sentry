@@ -78,7 +78,7 @@ To add a trusted local Bash diagnostic, install a regular file named `portable-d
 1. Open **Configuration → Dashboard data → Properties…** and check **Enable dashboard listener**.
 2. Choose `127.0.0.1` for a tunnel or reverse proxy. Choose the Pi's LAN address for direct access from that LAN. Keep port `8770` unless another port is needed.
 3. If a browser dashboard uses a different origin, enter its exact origin including the port when applicable, such as `https://dashboard.example` or `http://localhost:5173`.
-4. Click **Apply**, then use **Copy URL** and **Copy data token**. Give the dashboard the URL and send the token in its `Authorization: Bearer` header.
+4. Click **Apply**. Use **Copy Sentry API URL** for clients that read the feed directly and **Copy data token** for the `Authorization: Bearer` header. Use **Grafana setup…** to open the import steps from this page.
 
 The feed is read-only and uses a separate token from the admin console. **Apply** takes effect immediately. If the new address or port is unavailable, the previous listener keeps running. The Pi saves the choice in `dashboard-feed.json` beside the primary profile.
 
@@ -93,9 +93,9 @@ For encrypted access, use SSH forwarding or an HTTPS reverse proxy in front of t
 ### Import the network health dashboard
 
 1. Install the [Infinity data source](https://grafana.com/grafana/plugins/yesoreyeram-infinity-datasource/) on your Grafana server and create a data source named **Sentry JSON**. Use Grafana 12.4 or later with a compatible Infinity release.
-2. In the data source connection settings, set **Base URL** and **Allowed hosts** to the origin the Grafana **server** can reach, such as `http://127.0.0.1:8770` when the SSH tunnel terminates on the Grafana host. Leave off `/v1/`. For a feed bound to a LAN address, use its reachable origin or HTTPS proxy URL. Infinity sends the requests from Grafana, so leave the feed's browser origin blank for this setup.
+2. In the data source connection settings, set **Base URL** and **Allowed hosts** to the origin the Grafana **server** can reach, such as `http://127.0.0.1:8770` when the SSH tunnel terminates on the Grafana host. **Copy Grafana base URL** gives you the listener's origin without `/v1/`. If Grafana reaches the feed through a different address or HTTPS proxy, enter that origin instead. Infinity sends the requests from Grafana, so leave the feed's browser origin blank for this setup.
 3. Choose **Bearer token** authentication and paste the dashboard data token from Sentry. Select **Save & test**. The [Infinity connection settings](https://grafana.com/docs/plugins/yesoreyeram-infinity-datasource/latest/configure/) cover proxy and TLS settings.
-4. Select **Dashboards → New → Import**, upload [`sentry-network-health.json`](../dashboards/sentry-network-health.json), select **Sentry JSON** when prompted, and import. Select the interface and target at the top. Keep the page open for a continuous display with its default ten-second refresh. The baseline panels default to 30 days.
+4. Select **Dashboards → New → Import** and upload [`sentry-network-health.json`](../dashboards/sentry-network-health.json). In the desktop admin app, **Copy import file path** gives you the path to paste into the file picker. Select **Sentry JSON** when prompted, then choose the interface and target. The dashboard refreshes every ten seconds by default. The baseline panels default to 30 days.
 
 **Connection freshness** marks stale collectors after three configured intervals. Use the **Details** cell inspector to read incident evidence and expand **Operational events** for diagnostic runs and collection gaps. The target selector filters latency, check outcomes, baseline latency, and incidents. Narrow the time range to review older rows in a busy event or incident list.
 
