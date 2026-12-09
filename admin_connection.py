@@ -6,11 +6,13 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shutil
 import socket
 import subprocess
 import threading
 import time
+from contextlib import ExitStack
 
 from admin_client import Client
 
@@ -112,25 +114,56 @@ def _read_offer(data, sender, nonce):
         return None
 
 
+def _discovery_sources():
+    try:
+        info = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return []
+    addresses = dict.fromkeys(ipaddress.IPv4Address(item[4][0]) for item in info)
+    return [address for address in addresses
+            if not (address.is_unspecified or address.is_loopback or address.is_link_local or address.is_multicast)][:8]
+
+
+def _query_socket(source, nonce):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        if source is not None:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, source.packed)
+            sock.bind((str(source), 0))
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        sock.sendto(MAGIC + nonce.encode('ascii'), (GROUP, PORT))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
 def discover(source='', timeout=1.5):
     nonce = secrets.token_hex(16)
     offers = {}
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        if source:
-            interface = ipaddress.IPv4Address(source.strip())
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, interface.packed)
-            sock.bind((str(interface), 0))
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
-        sock.sendto(MAGIC + nonce.encode('ascii'), (GROUP, PORT))
+    selected = source.strip()
+    addresses = [ipaddress.IPv4Address(selected)] if selected else _discovery_sources()
+    with ExitStack() as resources:
+        pending = resources.enter_context(selectors.DefaultSelector())
+        for address in addresses:
+            try:
+                sock = resources.enter_context(_query_socket(address, nonce))
+            except OSError:
+                if selected:
+                    raise
+            else:
+                pending.register(sock, selectors.EVENT_READ)
+        if not pending.get_map():
+            pending.register(resources.enter_context(_query_socket(None, nonce)), selectors.EVENT_READ)
         end = time.monotonic() + timeout
         while (remaining := end - time.monotonic()) > 0 and len(offers) < 32:
-            sock.settimeout(remaining)
-            try:
-                data, sender = sock.recvfrom(MAX_MESSAGE + 1)
-            except socket.timeout:
-                break
-            if result := _read_offer(data, sender, nonce):
-                offers[(result['address'], result['ssh_port'])] = result
+            for key, _events in pending.select(remaining):
+                try:
+                    data, sender = key.fileobj.recvfrom(MAX_MESSAGE + 1)
+                except OSError:
+                    continue
+                if result := _read_offer(data, sender, nonce):
+                    offers[(result['address'], result['ssh_port'])] = result
     return sorted(offers.values(), key=lambda value: (value['name'], value['address']))
 
 

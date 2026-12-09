@@ -33,7 +33,7 @@ python3 monitor.py announce-admin --interface wlan0
 
 For persistent discovery on a supervised Pi, copy `deploy/systemd/sentry-admin-discovery@.service` to `~/.config/systemd/user/`, run `systemctl --user daemon-reload`, and enable `sentry-admin-discovery@wlan0.service` with `systemctl --user enable --now`. Discovery is opt-in and the service replies only to local IPv4 multicast requests. The reply carries a device name and SSH connection details. SSH verifies the device independently before authentication.
 
-In the desktop app, choose **Connect… → Discover on LAN**, then select the device in **Discovered devices** to fill in the connection form. If the workstation has several network interfaces, you can enter its local IPv4 address on the Pi’s LAN. Guest Wi-Fi, separate subnets, and networks that block multicast may require entering the Pi’s address manually.
+In the desktop app, choose **Connect… → Discover on LAN**, then select the device in **Discovered devices** to fill in the connection form. The app checks the workstation’s local IPv4 adapters. Enter a specific desktop IPv4 address to limit discovery to that adapter. Guest Wi-Fi, separate subnets, and networks that block multicast may require entering the Pi’s address manually.
 
 ## 2. Unlock and navigate
 

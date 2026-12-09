@@ -6,6 +6,11 @@ import admin_connection as connection
 
 
 class AdminConnectionTest(unittest.TestCase):
+    def test_discovery_checks_distinct_local_adapters_without_using_link_local(self):
+        addresses = ['192.0.2.8', '169.254.1.5', '127.0.0.1', '192.0.2.8', '198.51.100.14']
+        with patch.object(connection.socket, 'getaddrinfo', return_value=[(None, None, None, None, (ip, 0)) for ip in addresses]):
+            self.assertEqual([str(ip) for ip in connection._discovery_sources()], ['192.0.2.8', '198.51.100.14'])
+
     def test_discovery_uses_sender_address_and_matches_the_query(self):
         body = {'nonce': 'abcd', 'name': 'Pi', 'user': 'operator', 'ssh_port': 22, 'api_port': 8766,
                 'address': '203.0.113.25'}
