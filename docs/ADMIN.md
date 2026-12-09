@@ -49,6 +49,8 @@ Pick Wi-Fi or Ethernet from **Connection profile** at the top. Select a row and 
 - **Operations** shows incidents, gaps, diagnostics, and collector services. You can request a baseline or speed test and export closed incident reports.
 - **Configuration** contains the advanced TOML editor and dashboard data settings.
 
+On **Monitoring → Connections**, unlock to see each interface’s assigned role and live link next to collector freshness. **Idle** means the interface is assigned to Admin or Portable. **Stale** means the collector’s last reading has aged past the freshness window. The **Interface roles** dialog explains invalid combinations before you can apply them.
+
 After saving a target or sampling change, click **Restart changed collectors** to apply it. A shared target affects every profile that uses that inventory. Removing a target preserves incident evidence and closes any open incident for that target as a configuration change.
 
 For a device and its optional application check, select the connection profile and choose **Monitoring → Monitored targets → Add device…**. Enter a target ID and IPv4 address. An optional HTTP(S) URL on that same address uses the hourly schedule and expects HTTP 200 unless you specify another status. The ping uses the profile's regular schedule. Each check has independent incident evidence. Use **Add advanced target…** for gateways, uplinks, DNS names, standalone services, or an entry in a shared target inventory.

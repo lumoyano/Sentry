@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 
 from admin_client import Client
 from admin_connection import Tunnel, discover
+from interface_roles import ROLES, validate_roles
 from target_details import destination_text, display_destination, evidence_path, route_text
 
 
@@ -68,6 +69,23 @@ def _configure_type(root):
 
 def _shown(value):
     return '—' if value is None or value == '' else str(value)
+
+
+def _collector_state(connection, profile=None):
+    if profile:
+        if profile['role'] in ('admin', 'portable'):
+            return 'Idle'
+        service = profile['service']
+        states = {'inactive': 'Stopped', 'failed': 'Failed', 'activating': 'Starting', 'deactivating': 'Stopping'}
+        if service['available'] and service['state'] in states:
+            return states[service['state']]
+    if connection['status'] == 'unavailable':
+        return 'Unavailable'
+    if not connection['last_sample_at']:
+        return 'No readings'
+    if connection['stale']:
+        return 'Stale'
+    return {'standby': 'Standby', 'flag': 'Current · flagged'}.get(connection['status'], 'Current')
 
 
 _EVENT_TERMS = {'ip': 'IP', 'ipv4': 'IPv4', 'http': 'HTTP', 'https': 'HTTPS', 'dns': 'DNS', 'tcp': 'TCP',
@@ -707,31 +725,51 @@ class Desktop:
                            'current_link': profile['link'], 'collector_service': profile['service']}
                 self.show_event('Connection data', details, key)
 
-            self.table(('Profile', 'Interface', 'Role', 'Link', 'Collector', 'Current IPv4'),
+            link_labels = {'pass': 'Up', 'fail': 'Down', 'unavailable': 'Unknown'}
+            self.table(('Profile', 'Interface', 'Role', 'Link', 'Collector', 'Last reading (UTC)', 'Current IPv4'),
                        [(item['connection']['name'], key, (profiles[key]['role'] or '').title(),
-                         profiles[key]['link']['reason'] or 'up', profiles[key]['service']['state'],
+                         link_labels.get(profiles[key]['link']['result'], 'Unknown'), _collector_state(item, profiles[key]),
+                         item['last_sample_at'],
                          ', '.join(profiles[key]['addresses'])) for key, item in records],
                        open_row=open_connection)
             self.tool('Interface roles…', lambda: self.edit_roles(operating['roles']))
             if operating['error']:
                 self.status.set(operating['error'])
         else:
-            self.table(('Profile', 'Interface', 'Status', 'IPv4 address', 'Last observation (UTC)'),
-                       [(item['connection']['name'], key, item['status'], ', '.join(item['connection'].get('ipv4') or []),
-                         item.get('last_sample_at')) for key, item in records],
+            self.table(('Profile', 'Interface', 'Collector', 'Last reading (UTC)', 'Last recorded IPv4'),
+                       [(item['connection']['name'], key, _collector_state(item), item['last_sample_at'],
+                         ', '.join(item['connection'].get('ipv4') or [])) for key, item in records],
                        open_row=lambda index: self.show_event('Connection data', records[index][1], records[index][0]))
 
     def edit_roles(self, roles):
         editor = Editor(self, 'Interface roles')
+        choices = tuple(role.title() for role in ROLES)
+        selectors = []
         for key, label in (('eth0', 'Ethernet'), ('wlan0', 'Wi-Fi')):
-            editor.field(editor.body, label, key, roles[key].title(), choices=('Sentry', 'Admin', 'Portable'))
+            selectors.append(editor.field(editor.body, label, key, roles[key].title(), choices=choices))
         ttk.Label(editor.body, text='Use Ethernet when changing the Wi-Fi role. The Wi-Fi connection may drop.',
                   wraplength=_pixels(editor.window, 400)).grid(column=0, columnspan=2, sticky='w', pady=4)
 
-        def save():
-            self.action('', 'roles', editor=editor, roles={key: value.lower() for key, value in editor.get().items()})
+        def check_roles(_event=None):
+            values = {key: value.lower() for key, value in editor.get().items()}
+            try:
+                validate_roles(values)
+            except ValueError as exc:
+                editor.error.set(str(exc))
+                apply.state(['disabled'])
+                return None
+            editor.error.set('')
+            apply.state(['!disabled'])
+            return values
 
-        editor.finish('Apply roles', save)
+        def save():
+            if values := check_roles():
+                self.action('', 'roles', editor=editor, roles=values)
+
+        apply = editor.finish('Apply roles', save)
+        for selector in selectors:
+            selector.bind('<<ComboboxSelected>>', check_roles)
+        check_roles()
 
     def paths(self, _connections, _profile, data):
         records = data['paths']['targets']
