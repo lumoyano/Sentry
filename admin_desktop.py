@@ -547,7 +547,7 @@ class Desktop:
         self.access.configure(text='Lock' if self.token else 'Unlock')
         connection = f'{self.tunnel.host} via SSH' if self.tunnel else f'127.0.0.1:{self.port}'
         self.access_text.set(connection + '  |  ' + ('Unlocked' if self.token else 'Read-only'))
-        self.apply.state(['!disabled' if self.token and self.pending else 'disabled'])
+        self.apply.state(['disabled'])
         before = self.portable_before
         self.submit(lambda client: self.fetch(client, page, selected, before),
                     lambda result: self.display(page, selected, result, message))
@@ -573,6 +573,7 @@ class Desktop:
             self.refresh()
             return
         connections, self.workspace, self.profile, data = result
+        self.apply.state(['!disabled' if self.restartable_changes() else 'disabled'])
         self.profile_ids = list(connections)
         self.selector.configure(values=[f"{item['connection']['name']} ({key})" for key, item in connections.items()])
         if self.profile in connections:
@@ -824,7 +825,7 @@ class Desktop:
             self.pending.update(result['affected_profiles'])
             if editor.window.winfo_exists():
                 editor.window.destroy()
-            self.refresh(result['message'])
+            self.refresh('Configuration saved. See Collector services for restart status.')
 
         self.submit(lambda client: client.admin('save', {'document': document['id'], 'revision': document['revision'],
                                                           **change}), saved, editor=editor)
@@ -1127,13 +1128,22 @@ class Desktop:
         editor.finish('Request', request)
 
     def action(self, key, action, editor=None, **options):
+        previous_roles = ((self.workspace or {}).get('operating') or {}).get('roles', {})
+
         def done(result):
             if action in ('start', 'restart'):
                 self.pending.discard(key)
-            self.pending.update(result.get('affected_profiles', ()))
+            if action == 'roles':
+                self.pending.difference_update(
+                    interface for interface, role in options['roles'].items()
+                    if role == 'sentry' and previous_roles.get(interface) in ('admin', 'portable'))
+            affected = result.get('affected_profiles', ())
+            self.pending.update(affected)
             if editor and editor.window.winfo_exists():
                 editor.window.destroy()
-            self.refresh(result['message'])
+            message = ('Monitoring settings reset. See Collector services for restart status.'
+                       if action == 'reset-configuration' and affected else result['message'])
+            self.refresh(message)
 
         self.submit(lambda client: client.admin('action', {'profile': key, 'action': action, **options}), done, editor=editor)
 
@@ -1240,8 +1250,11 @@ class Desktop:
 
     def services(self, _connections, _profile, _data):
         profiles = self.workspace['profiles']
-        selected = self.table(('Profile', 'Unit', 'State'), [(profile['name'], profile['service'].get('unit'),
-                                                               profile['service']['state']) for profile in profiles])
+        labels = {'sentry_mode': 'Saved · applies in Sentry mode', 'external': 'Saved · restart externally',
+                  'restart': 'Saved · restart needed', 'start': 'Saved · applies when started'}
+        selected = self.table(('Profile', 'Unit', 'State', 'Saved changes'),
+                              [(profile['name'], profile['service'].get('unit'),
+                                profile['service']['state'], labels.get(self.pending_apply_state(profile))) for profile in profiles])
 
         def invoke(action):
             index = selected()
@@ -1257,9 +1270,26 @@ class Desktop:
         for name in ('Start', 'Stop', 'Restart'):
             self.tool(name, lambda action=name.lower(): invoke(action))
 
+    def pending_apply_state(self, profile):
+        if profile['id'] not in self.pending:
+            return None
+        if profile.get('role') in ('admin', 'portable'):
+            return 'sentry_mode'
+        service = profile['service']
+        if not service['available']:
+            return 'external'
+        return 'restart' if service['state'] == 'active' else 'start'
+
+    def restartable_changes(self):
+        if not self.token:
+            return []
+        return [profile['id'] for profile in (self.workspace or {}).get('profiles', [])
+                if self.pending_apply_state(profile) == 'restart']
+
     def restart_changed(self):
-        profiles = [item['id'] for item in (self.workspace or {}).get('profiles', [])
-                    if item['id'] in self.pending and item['service']['available'] and item.get('role') in (None, 'sentry')]
+        profiles = self.restartable_changes()
+        if self.busy or not profiles:
+            return
 
         def restart(client):
             completed = []
@@ -1274,16 +1304,10 @@ class Desktop:
         def done(result):
             completed, error = result
             self.pending.difference_update(completed)
-            self.apply.state(['!disabled' if self.pending else 'disabled'])
-            if error:
-                self.status.set(error)
-            else:
-                self.refresh('Collector restart requested.')
+            self.refresh(error or 'Collector restart requested.')
 
-        if profiles:
-            self.submit(restart, done)
-        else:
-            self.status.set('No changed collectors are available to restart.')
+        self.apply.state(['disabled'])
+        self.submit(restart, done)
 
     def files(self, _connections, _profile, _data):
         records = self.workspace['documents']
@@ -1291,14 +1315,14 @@ class Desktop:
         selected = self.table(('File', 'Type', 'Profiles'), [(item['name'], item['kind'], ', '.join(item['profiles']))
                                                              for item in records], open_row=edit)
         self.tool('Edit TOML…', lambda: edit(selected()) if selected() is not None else None, bool(records))
-        self.tool('Reset Sentry configuration…', self.reset_configuration)
+        self.tool('Reset monitoring settings…', self.reset_configuration)
 
     def reset_configuration(self):
         confirmed = messagebox.askyesno(
-            'Reset Sentry configuration',
+            'Reset monitoring settings',
             'Reset monitoring settings for all profiles? This clears configured targets and speed peers, '
             'and disconnects shared target inventories from the profiles.\n\n'
-            'Saved history, retention, inventory files, credentials, and management access are kept.',
+            'Saved history, retention, inventory files, credentials, interface roles, dashboard feed, and management access are kept.',
             parent=self.root, default=messagebox.NO)
         if confirmed:
             self.action('', 'reset-configuration', confirm=True)
