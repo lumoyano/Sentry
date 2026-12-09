@@ -67,6 +67,14 @@ The Pi needs the [USB boot helper installed once](CONNECTIONS.md#enable-the-setu
 
 During a planned maintenance window, test the stick once while another way into the Pi is available. Verify **Setup Mode active** in Admin before relying on it in the field.
 
+#### Prepare the Pi for a presentation from Windows
+
+1. Join the Opal's regular Wi-Fi. Leave the Pi connected to a LAN port on the Opal.
+2. Double-click [Presentation Setup.cmd](../deploy/Presentation%20Setup.cmd). It defaults to `redleader@192.168.8.124`. Authenticate with your Pi SSH credentials when prompted.
+3. Save the Wi-Fi name, password, and Pi address displayed in the terminal. The launcher verifies that the management hotspot is active and leaves Ethernet assigned to Sentry. The Pi keeps its hotspot running when your PC switches networks.
+
+To restore the prior interface roles, reconnect to the Opal and run the launcher with `-Restore`. If the Pi's Ethernet address changed, pass `-PiAddress <new-address>`. Keep the launcher and `presentation-setup.ps1` in the same folder.
+
 ## 3. Run a portable assessment
 
 Assign the test interface to **Portable** and the other interface to **Admin** under **Configuration → Administration → Change mode or interface roles…**. Plug Ethernet into the test jack or join the test Wi-Fi using the Pi's configured client profile. Open **Operations → Portable sessions** over the admin connection. Each new link starts an assessment and records IPv4 prefixes, gateway, DNS, and available switch and port advertisements. Sentry waits briefly for IPv4 and records if it saw only a link-local address or no address.
