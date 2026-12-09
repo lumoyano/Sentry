@@ -110,6 +110,19 @@ class AdminConsoleTest(unittest.TestCase):
                          'operation': 'remove-target', 'original_name': 'test_host'})[0], 400)
         self.assertEqual(self.inventory.read_text(), inventory['text'])
 
+    def test_device_can_use_profile_ping_cadence_and_an_hourly_http_status(self):
+        document = self.request('/admin/api/document?id=eth0')[1]
+        target = {'name': 'vm', 'role': 'host', 'ping': '192.0.2.20',
+                  'hourly_url': 'http://192.0.2.20:8080/health', 'hourly_expected_status': 204}
+        save = {'document': 'eth0', 'revision': document['revision'], 'operation': 'target', 'target': target}
+        other_host = {**target, 'hourly_url': 'http://192.0.2.21/health'}
+        self.assertEqual(self.request('/admin/api/save', {**save, 'target': other_host})[0], 400)
+        self.assertEqual(self.request('/admin/api/save', save)[0], 200)
+        profiles = self.request('/admin/api/workspace')[1]['profiles']
+        device = next(item for item in profiles[1]['targets'] if item['name'] == 'vm')
+        self.assertEqual(device, {**target, 'interval_s': 30, 'document': 'eth0'})
+        self.assertTrue(all(item['name'] != 'vm' for item in profiles[0]['targets']))
+
     def test_config_reset_keeps_history_and_access_and_supports_an_empty_profile(self):
         inventory_text = self.inventory.read_text()
         token_file = admin_console.token_path(self.wifi)

@@ -2,6 +2,7 @@
 
 import argparse
 import http.client
+import ipaddress
 import json
 import queue
 import re
@@ -695,12 +696,46 @@ class Desktop:
         records = profile['targets']
         names = {doc['id']: doc['name'] for doc in self.workspace['documents']}
         edit = lambda index: self.load_target(profile, records[index])
-        selected = self.table(('Name', 'Address or URL', 'Role', 'Seconds', 'On failure', 'Source'),
-                              [(item.get('label', item['name']), display_destination(item.get('ping') or item['url']), item['role'],
-                                item['interval_s'], 'Incident' if item.get('incident_on_failure', True) else 'Status only',
+        selected = self.table(('Name', 'Address or URL', 'Hourly HTTP', 'Role', 'Seconds', 'On failure', 'Source'),
+                              [(item.get('label', item['name']), display_destination(item.get('ping') or item['url']),
+                                display_destination(item['hourly_url']) if 'hourly_url' in item else None,
+                                item['role'], item['interval_s'],
+                                'Incident' if item.get('incident_on_failure', True) else 'Status only',
                                 names.get(item['document'])) for item in records], open_row=edit)
-        self.tool('Add…', lambda: self.load_target(profile, None))
+        self.tool('Add device…', lambda: self.submit(lambda client: client.document(profile['id']), self.device_editor),
+                  profile['id'] != 'system')
+        self.tool('Add advanced target…', lambda: self.load_target(profile, None))
         self.tool('Properties…', lambda: edit(selected()) if selected() is not None else None, bool(records))
+
+    def device_editor(self, document):
+        editor = Editor(self, 'Add monitored device')
+        editor.field(editor.body, 'Target ID', 'name')
+        editor.field(editor.body, 'IPv4 address', 'address')
+        editor.field(editor.body, 'Hourly HTTP(S) URL (optional)', 'url')
+        editor.field(editor.body, 'Expected HTTP status (default 200)', 'status')
+
+        def save():
+            values = {key: value.strip() for key, value in editor.get().items()}
+            try:
+                address = str(ipaddress.IPv4Address(values['address']))
+            except ValueError:
+                editor.error.set('Enter a device IPv4 address.')
+                return
+            target = {'name': values['name'], 'role': 'host', 'ping': address}
+            if values['url']:
+                target['hourly_url'] = values['url']
+            if values['status']:
+                if not values['url']:
+                    editor.error.set('Enter an HTTP(S) URL to set its expected status.')
+                    return
+                try:
+                    target['hourly_expected_status'] = int(values['status'])
+                except ValueError:
+                    editor.error.set('Enter a whole-number HTTP status.')
+                    return
+            self.save(document, {'operation': 'target', 'target': target}, editor)
+
+        editor.finish('Save', save)
 
     def load_target(self, profile, target):
         sources = {f"{doc['name']} ({doc['id']})": doc['id'] for doc in self.workspace['documents']

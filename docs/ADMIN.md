@@ -51,6 +51,8 @@ Pick Wi-Fi or Ethernet from **Connection profile** at the top. Select a row and 
 
 After saving a target or sampling change, click **Restart changed collectors** to apply it. A shared target affects every profile that uses that inventory. Removing a target preserves incident evidence and closes any open incident for that target as a configuration change.
 
+For a device and its optional application check, select the connection profile and choose **Monitoring → Monitored targets → Add device…**. Enter a target ID and IPv4 address. An optional HTTP(S) URL on that same address uses the hourly schedule and expects HTTP 200 unless you specify another status. The ping uses the profile's regular schedule. Each check has independent incident evidence. Use **Add advanced target…** for gateways, uplinks, DNS names, standalone services, or an entry in a shared target inventory.
+
 Use **Configuration → Configuration files → Reset Sentry configuration…** to reset monitoring settings across all profiles. Review the summary and confirm. The reset clears configured targets and speed settings and detaches shared target inventories. It keeps the inventory files, retention policy, SQLite history, credentials, interface roles, dashboard feed, and current management connection. Select **Restart changed collectors** to apply the defaults to running collectors.
 
 Open **Operations → Diagnostics and baselines → Regular checks** to see recent checks for the selected profile, including link, host, and application results. Each row shows when the check ran, its outcome, latency, HTTP status when available, and any failure or skip reason. Use **F5** to fetch the latest results. Targets on separate schedules appear in the rounds when their checks are due.

@@ -97,7 +97,7 @@ To measure both directions hourly and in the daily baseline, use a test peer aut
 
 ## Configure an uplink check
 
-In **Monitoring → Monitored targets**, add a target with role **Uplink** and set its IP address, DNS name, or HTTP health URL. Choose an existing endpoint beyond the router whose upstream reachability you want to measure. The same Pi interface sends the check according to the target’s cadence. Each profile can use an appropriate target for its route. `unavailable / not_configured` means the profile has no uplink check.
+In **Monitoring → Monitored targets → Add advanced target…**, select role **Uplink** and set its IP address, DNS name, or HTTP health URL. Choose an existing endpoint beyond the router whose upstream reachability you want to measure. The same Pi interface sends the check according to the target’s cadence. Each profile can use an appropriate target for its route. `unavailable / not_configured` means the profile has no uplink check.
 
 ## Inspect both from one API
 
