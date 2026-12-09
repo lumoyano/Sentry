@@ -17,6 +17,7 @@ failure_confirmations = 2
 recovery_confirmations = 2
 raw_retention_days = 7
 hourly_interval_s = 3600
+# Scheduled tests use the configured speed peer. The latency trigger is independent.
 hourly_speed = false
 baseline_hour = 3 # Pi local start time.
 baseline_window_min = 30

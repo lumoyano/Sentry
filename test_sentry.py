@@ -240,6 +240,23 @@ class IncidentsTest(unittest.TestCase):
 
 
 class ScheduleTest(unittest.TestCase):
+    def test_hourly_throughput_runs_with_latency_triggers_off(self):
+        settings = {'speed': {'automatic': False}, 'hourly_interval_s': 3600, 'hourly_speed': True}
+        self.assertEqual(list(monitor.diagnostic_candidates(settings, 3601, 3590, None, True)),
+                         [('hourly', '1', None)])
+        self.assertEqual(list(monitor.diagnostic_candidates(settings, 3601, 3590, 'speed_budget_exhausted', False)),
+                         [('hourly', '1', 'speed_budget_exhausted')])
+
+    def test_budget_can_cover_hourly_and_daily_baseline_downloads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'wifi.toml'
+            path.write_text('hourly_speed=true\nbaseline_speed=true\n[[endpoints]]\nname="gateway"\nrole="gateway"\n'
+                            'ping="192.0.2.1"\n[speed]\nurl="http://192.0.2.1/speed.bin"\n'
+                            'automatic=false\nmax_tests_per_day=30\n')
+            settings = config.load(path)
+        self.assertEqual(settings['speed']['max_tests_per_day'], 30)
+        self.assertTrue(settings['hourly_speed'] and settings['baseline_speed'])
+
     def test_destination_survives_an_unavailable_route_and_omits_query(self):
         routes = telemetry.RouteInspector('eth0')
         with patch.object(routes, 'lookup', return_value=None):

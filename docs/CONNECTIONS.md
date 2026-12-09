@@ -75,7 +75,13 @@ Start the simulator on the intended Wi-Fi or Ethernet peer with its local IP and
 python3 monitor.py --config wifi.toml request-speed
 ```
 
-This queues one test for the running collector. Requests wait for the shared cooldown and rolling daily budget, and expire after 15 minutes. `automatic = false` leaves transfers manual while host and application checks keep running. `/v1/speed?profile=wlan0` shows pending work, the current block reason, budget, and history with bytes, elapsed time, and download Mbps. A local peer measures the route to that peer. Configure an upstream peer separately to measure an internet path.
+This queues one test for the running collector. Requests wait for the shared cooldown and rolling daily budget, and expire after 15 minutes. `automatic = false` disables latency-triggered transfers. The explicit hourly and daily schedules also work with `automatic = false`. `/v1/speed?profile=wlan0` shows the schedules, pending work, block reason, budget, and history. A local peer measures the route to that peer. Configure an upstream peer to measure an internet path.
+
+Set `hourly_speed = true` and `baseline_speed = true` at the top of the profile, then configure `[speed]` with a peer. The default hourly run and a daily baseline transfer can use 25 attempts in 24 hours. Set `[speed].max_tests_per_day` to a value such as 30 to leave room for manual requests. At a 2 MiB payload, the scheduled transfers use about 50 MiB per day plus protocol overhead. The cooldown and rolling cap still apply. Keep the peer online during the scheduled windows.
+
+## Configure an uplink check
+
+In **Monitoring → Monitored targets**, add a target with role **Uplink** and set its IP address, DNS name, or HTTP health URL. Choose an existing endpoint beyond the router whose upstream reachability you want to measure. The same Pi interface sends the check according to the target’s cadence. Each profile can use an appropriate target for its route. `unavailable / not_configured` means the profile has no uplink check.
 
 ## Inspect both from one API
 

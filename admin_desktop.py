@@ -781,11 +781,14 @@ class Desktop:
 
         def baseline_cells(entry):
             item = entry['measurements']
+            measurement = item.get('speed') or {}
+            speed_result = measurement.get('result') or item.get('speed_skip_reason')
             return (item.get('kind'), item.get('from'), item.get('through'), item.get('state'),
-                    f"{item.get('rounds', 0)}/{item.get('expected_rounds', 0)}")
+                    f"{item.get('rounds', 0)}/{item.get('expected_rounds', 0)}", measurement.get('mbps'),
+                    speed_result.replace('_', ' ') if speed_result else None)
 
         baseline_tab = tab_for('Baselines')
-        self.event_table(('Kind', 'From (UTC)', 'Through (UTC)', 'Status', 'Rounds'),
+        self.event_table(('Kind', 'From (UTC)', 'Through (UTC)', 'Status', 'Rounds', 'Download (Mbps)', 'Speed result'),
                          [entry for entry in baseline['recent'] if entry.get('measurements')], baseline_cells,
                          title='Baseline data', parent=baseline_tab)
         if baseline['queued']:
@@ -801,6 +804,10 @@ class Desktop:
                          title='Speed test data', parent=speed_tab, payload=lambda pair: pair[0])
         if speed['enabled']:
             ttk.Label(speed_tab, text=f"Attempts in 24 hours: {speed['budget']['used']}/{speed['budget']['limit']}").pack(anchor='w', padx=4)
+            if schedules := speed.get('scheduled'):
+                hourly = 'on' if schedules['hourly'] else 'off'
+                daily = 'on' if schedules['daily_baseline'] else 'off'
+                ttk.Label(speed_tab, text=f'Hourly speed {hourly} · Daily baseline speed {daily}').pack(anchor='w', padx=4)
         if profile:
             self.tool('Request baseline…', lambda: self.baseline(profile))
             self.tool('Request speed test', lambda: self.action(profile['id'], 'speed'), profile['speed_configured'])

@@ -182,7 +182,7 @@ def load(path, overrides=None):
             'timeout_s': _number(speed, 'timeout_s', 8, 1, 30, (int, float)),
             'min_mbps': _number(speed, 'min_mbps', 10, 0.01, 10000, (int, float)),
             'cooldown_s': _number(speed, 'cooldown_s', 300, 30, 3600, (int,)),
-            'max_tests_per_day': _number(speed, 'max_tests_per_day', 12, 1, 24, (int,)),
+            'max_tests_per_day': _number(speed, 'max_tests_per_day', 12, 1, 48, (int,)),
             'confirmations': _number(speed, 'confirmations', 2, 2, 10, (int,)),
             'automatic': speed.get('automatic', True),
         }

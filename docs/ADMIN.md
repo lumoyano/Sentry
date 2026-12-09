@@ -57,6 +57,8 @@ Double-click a connection, path, regular check, diagnostic run, baseline, speed 
 
 Regular checks and Target paths show each name with its destination. Incidents show the destination and the recorded opening path. Open an incident to review its opening and recovery routes separately, including the interface, source IPv4, and any next hop. A route marked unavailable has no matching recorded route evidence. HTTP destinations omit URL query parameters in result data.
 
+Under **Monitoring → Sampling and thresholds → Properties… → Speed tests**, set the download peer and enable the hourly and daily baseline options. The latency-triggered option controls extra transfers. The **Speed tests** tab shows which schedules are enabled, and the **Baselines** tab shows download results or skip reasons.
+
 ## 3. Publish dashboard data
 
 1. Open **Configuration → Dashboard data → Properties…** and check **Enable dashboard listener**.

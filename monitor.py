@@ -185,7 +185,7 @@ def diagnostic_candidates(settings, now, first_round_at, speed_blocker, speed_re
         yield 'manual', requested_slot, None
     if first_round_at is not None:
         hourly_slot = int(now // settings['hourly_interval_s'])
-        yield 'hourly', str(hourly_slot), speed_blocker if automatic and settings['hourly_speed'] else 'hourly_speed_disabled'
+        yield 'hourly', str(hourly_slot), speed_blocker if settings['hourly_speed'] else 'hourly_speed_disabled'
     if automatic and speed_blocker is None and speed_requested:
         yield 'triggered', str(int(now * 1000)), None
 
@@ -382,6 +382,8 @@ def speed_status(db, now, settings, limit):
             'peer': urlsplit(speed['url']).hostname if speed else None,
             'configured_bytes': speed['bytes'] if speed else None,
             'automatic': speed['automatic'] if speed else False,
+            'scheduled': {'hourly': bool(speed and settings['hourly_speed']),
+                          'daily_baseline': bool(speed and settings['baseline_speed'])},
             'block_reason': blocked, 'queued': queued_speed(settings, now) if speed else None,
             'budget': {'used': attempts, 'limit': speed['max_tests_per_day'], 'window_s': 86400} if speed else None,
             'tests': storage.diagnostics(db, limit, speed_only=True)}
