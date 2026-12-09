@@ -439,6 +439,22 @@ class ScheduleTest(unittest.TestCase):
         later = list(monitor.diagnostic_candidates(settings, at + 3600, at + 3590, None, False))
         self.assertEqual([item[0] for item in later], ['hourly'])
 
+    def test_scheduled_speed_waits_for_cooldown_inside_each_window(self):
+        settings = {'interval_s': 30, 'hourly_interval_s': 3600, 'hourly_speed': True,
+                    'speed': {'automatic': False, 'cooldown_s': 300}}
+        at = 3600
+        # A daily speed measurement just ran. Keep the hourly slot available until cooldown clears.
+        args = at + 30, at, 'speed_cooldown', False
+        self.assertEqual(list(monitor.diagnostic_candidates(settings, *args, last_speed=at)), [])
+        self.assertEqual(list(monitor.diagnostic_candidates(settings, at + 300, at, None, False,
+                                                           last_speed=at)), [('hourly', '1', None)])
+        # If the last transfer is too close to the end of the hour, record the skip in that hour.
+        self.assertEqual(list(monitor.diagnostic_candidates(settings, 7080, 7020, 'speed_cooldown', False,
+                                                           last_speed=7020)), [('hourly', '1', 'speed_cooldown')])
+        self.assertTrue(monitor.cooldown_clears_before(settings, 'speed_cooldown', at - 60, at + 1800))
+        self.assertFalse(monitor.cooldown_clears_before(settings, 'speed_cooldown', at, at + 300))
+        self.assertFalse(monitor.cooldown_clears_before(settings, 'speed_budget_exhausted', at, at + 1800))
+
     def test_daily_snapshot_runs_configured_checks_and_is_included_in_the_reference(self):
         settings = config.load(Path('config.example.toml'))
         settings['endpoints'][1].update(hourly_url='http://192.0.2.20/check', hourly_expected_status=204)

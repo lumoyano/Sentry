@@ -181,13 +181,22 @@ def queue_speed(settings):
     return True
 
 
-def diagnostic_candidates(settings, now, first_round_at, speed_blocker, speed_requested, requested_slot=None):
+def cooldown_clears_before(settings, reason, last_speed, deadline):
+    return (reason == 'speed_cooldown' and last_speed is not None
+            and last_speed + settings['speed']['cooldown_s'] + settings['interval_s'] < deadline)
+
+
+def diagnostic_candidates(settings, now, first_round_at, speed_blocker, speed_requested, requested_slot=None,
+                          *, last_speed=None):
     automatic = (settings.get('speed') or {}).get('automatic', True)
     if speed_blocker is None and requested_slot:
         yield 'manual', requested_slot, None
     if first_round_at is not None:
-        hourly_slot = int(now // settings['hourly_interval_s'])
-        yield 'hourly', str(hourly_slot), speed_blocker if settings['hourly_speed'] else 'hourly_speed_disabled'
+        interval = settings['hourly_interval_s']
+        hourly_slot = int(now // interval)
+        reason = speed_blocker if settings['hourly_speed'] else 'hourly_speed_disabled'
+        if not cooldown_clears_before(settings, reason, last_speed, (hourly_slot + 1) * interval):
+            yield 'hourly', str(hourly_slot), reason
     if automatic and speed_blocker is None and speed_requested:
         yield 'triggered', str(int(now * 1000)), None
 
@@ -380,6 +389,9 @@ def collect(settings):
                         reason = ('outside_configured_subnet' if not network_ready else
                                   speed_block_reason(settings, db, now, last_speed)) if wants_speed else (
                                       'baseline_speed_disabled' if snapshot else 'passive_baseline')
+                        if snapshot and cooldown_clears_before(settings, reason, last_speed, window['end']):
+                            window = None
+                    if window:
                         with db:
                             identifier = storage.begin_diagnostic(
                                 db, 'baseline_snapshot' if snapshot else 'baseline', window['slot'], now, reason is None)
@@ -397,7 +409,8 @@ def collect(settings):
                     queued_slot = queued['slot'] if queued else None
                     requested = automatic and blocked is None and (latency_evidence or storage.monitoring_speed(db))
                     first_round_at = recent_samples[0][0] if len(recent_samples) == 3 else None
-                    for kind, slot, reason in diagnostic_candidates(settings, now, first_round_at, blocked, requested, queued_slot):
+                    for kind, slot, reason in diagnostic_candidates(settings, now, first_round_at, blocked, requested,
+                                                                    queued_slot, last_speed=last_speed):
                         if storage.has_diagnostic(db, kind, slot):
                             if kind == 'manual':
                                 speed_request_path(settings).unlink(missing_ok=True)

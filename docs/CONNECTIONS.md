@@ -79,7 +79,7 @@ python3 monitor.py --config wifi.toml request-speed
 
 This queues one test for the running collector. Requests wait for the shared cooldown and rolling daily budget, and expire after 15 minutes. `automatic = false` disables latency-triggered transfers. The explicit hourly and daily schedules also work with `automatic = false`. `/v1/speed?profile=wlan0` shows the schedules, pending work, block reason, budget, and history. A local peer measures the route to that peer. Configure an upstream peer to measure an internet path.
 
-Set `hourly_speed = true` and `baseline_speed = true` at the top of the profile, then configure `[speed]` with a peer. The default hourly run and a daily baseline transfer can use 25 attempts in 24 hours. Set `[speed].max_tests_per_day` to a value such as 30 to leave room for manual requests. At a 2 MiB payload, the scheduled transfers use about 50 MiB per day plus protocol overhead. The cooldown and rolling cap still apply. Keep the peer online during the scheduled windows.
+Set `hourly_speed = true` and `baseline_speed = true` at the top of the profile, then configure `[speed]` with a peer. The default hourly run and a daily baseline transfer can use 25 attempts in 24 hours. Set `[speed].max_tests_per_day` to a value such as 30 to leave room for manual requests. At a 2 MiB payload, the scheduled transfers use about 50 MiB per day plus protocol overhead. When cooldown can clear within the scheduled window, Sentry waits and attempts the transfer later in that window. The rolling cap still applies. Keep the peer online during the scheduled windows.
 
 ## Measure internet download and upload
 
