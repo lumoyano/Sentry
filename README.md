@@ -8,6 +8,8 @@ For independent host and application schedules, passive Wi-Fi telemetry, manual 
 
 For the native desktop administrator, including target and schedule editors, collector controls, and dashboard data publication, see [Sentry Administration](docs/ADMIN.md).
 
+For a ready-to-import Grafana dashboard with network health charts and incident details, see [Dashboard setup](docs/ADMIN.md#import-the-network-health-dashboard).
+
 For on-demand checks of a jack, route, or application from a chosen interface, see [Network Check](docs/NETWORK_CHECK.md). It also includes an opt-in path trace. See the [feature review backlog](docs/FEATURE_BACKLOG.md) for deferred ideas.
 
 ## What runs

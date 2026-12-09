@@ -85,3 +85,26 @@ ssh -N -L 127.0.0.1:8770:127.0.0.1:8770 <pi-user>@<pi-wifi-ip>
 ```
 
 For encrypted access, use SSH forwarding or an HTTPS reverse proxy in front of the loopback listener. To verify the feed, request `/v1/connections` with the data token. The response lists the connection profiles.
+
+### Import the network health dashboard
+
+1. Install the [Infinity data source](https://grafana.com/grafana/plugins/yesoreyeram-infinity-datasource/) on your Grafana server and create a data source named **Sentry JSON**. Use Grafana 12.4 or later with a compatible Infinity release.
+2. In the data source connection settings, set **Base URL** and **Allowed hosts** to the origin the Grafana **server** can reach, such as `http://127.0.0.1:8770` when the SSH tunnel terminates on the Grafana host. Leave off `/v1/`. For a feed bound to a LAN address, use its reachable origin or HTTPS proxy URL. Infinity sends the requests from Grafana, so leave the feed's browser origin blank for this setup.
+3. Choose **Bearer token** authentication and paste the dashboard data token from Sentry. Select **Save & test**. The [Infinity connection settings](https://grafana.com/docs/plugins/yesoreyeram-infinity-datasource/latest/configure/) cover proxy and TLS settings.
+4. Select **Dashboards → New → Import**, upload [`sentry-network-health.json`](../dashboards/sentry-network-health.json), select **Sentry JSON** when prompted, and import. Select the interface and target at the top. Keep the page open for a continuous display with its default ten-second refresh. The baseline panels default to 30 days.
+
+**Connection freshness** marks stale collectors after three configured intervals. Use the **Details** cell inspector to read incident evidence and expand **Operational events** for diagnostic runs and collection gaps. The target selector filters latency, check outcomes, baseline latency, and incidents. Narrow the time range to review older rows in a busy event or incident list.
+
+### Dashboard feed queries
+
+| Endpoint | Returns |
+| --- | --- |
+| `/v1/dashboard/profiles` | Interface roles, freshness, and configured cadence |
+| `/v1/dashboard/targets` | Configured targets and their latest results without URL query strings |
+| `/v1/dashboard/metrics` | Bucketed latency and counts by outcome, with nulls for missing observations |
+| `/v1/dashboard/baselines` | Daily baseline latency by target and measured route |
+| `/v1/dashboard/throughput` and `/v1/dashboard/baseline-throughput` | Measured transfer rates and daily baseline transfer rates |
+| `/v1/dashboard/events` | Diagnostic runs and collection gaps |
+| `/v1/dashboard/incidents` and `/v1/dashboard/incident-trend` | Incidents overlapping the selected range, plus counts of starts and confirmed recoveries |
+
+Historical endpoints accept `profile` and an inclusive `from` and exclusive `to` in Unix milliseconds, up to 366 days. They default to the latest 24 hours. Use `target` for one monitored target or `*` for all on applicable routes. For events and incidents, a returned `next_before` can be passed as `before` with the same range and filters. The table endpoints return up to 200 rows per page. Metrics summarize up to the newest 20,000 raw rounds and return `truncated` and `loaded_from` when relevant. Use a shorter range for full detail where readings are dense.

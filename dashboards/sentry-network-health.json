@@ -1,0 +1,1104 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_SENTRY",
+      "label": "Sentry JSON",
+      "description": "Infinity data source for the Sentry feed",
+      "type": "datasource",
+      "pluginId": "yesoreyeram-infinity-datasource",
+      "pluginName": "Infinity"
+    }
+  ],
+  "__requires": [
+    {
+      "type": "grafana",
+      "id": "grafana",
+      "name": "Grafana",
+      "version": "12.4.0"
+    },
+    {
+      "type": "datasource",
+      "id": "yesoreyeram-infinity-datasource",
+      "name": "Infinity",
+      "version": "4.1.8"
+    }
+  ],
+  "uid": "sentry-network-health",
+  "title": "Sentry Network Health",
+  "schemaVersion": 41,
+  "version": 1,
+  "editable": true,
+  "tags": [
+    "Sentry",
+    "Network health"
+  ],
+  "refresh": "10s",
+  "timezone": "browser",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "profile",
+        "label": "Interface",
+        "type": "query",
+        "datasource": {
+          "type": "yesoreyeram-infinity-datasource",
+          "uid": "${DS_SENTRY}"
+        },
+        "refresh": 1,
+        "hide": 0,
+        "multi": false,
+        "includeAll": false,
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "options": [],
+        "definition": "/v1/dashboard/profiles",
+        "query": {
+          "refId": "variable",
+          "queryType": "infinity",
+          "infinityQuery": {
+            "refId": "variable",
+            "datasource": {
+              "type": "yesoreyeram-infinity-datasource",
+              "uid": "${DS_SENTRY}"
+            },
+            "type": "json",
+            "source": "url",
+            "parser": "backend",
+            "format": "table",
+            "url": "/v1/dashboard/profiles",
+            "url_options": {
+              "method": "GET"
+            },
+            "root_selector": "rows",
+            "columns": [
+              { "selector": "label", "text": "__text", "type": "string" },
+              { "selector": "id", "text": "__value", "type": "string" }
+            ]
+          }
+        }
+      },
+      {
+        "name": "target",
+        "label": "Target",
+        "type": "query",
+        "datasource": {
+          "type": "yesoreyeram-infinity-datasource",
+          "uid": "${DS_SENTRY}"
+        },
+        "refresh": 1,
+        "hide": 0,
+        "multi": false,
+        "includeAll": true,
+        "allValue": "*",
+        "current": {
+          "text": "All",
+          "value": "$__all",
+          "selected": true
+        },
+        "options": [],
+        "definition": "/v1/dashboard/targets?profile=${profile:percentencode}",
+        "query": {
+          "refId": "variable",
+          "queryType": "infinity",
+          "infinityQuery": {
+            "refId": "variable",
+            "datasource": {
+              "type": "yesoreyeram-infinity-datasource",
+              "uid": "${DS_SENTRY}"
+            },
+            "type": "json",
+            "source": "url",
+            "parser": "backend",
+            "format": "table",
+            "url": "/v1/dashboard/targets?profile=${profile:percentencode}",
+            "url_options": {
+              "method": "GET"
+            },
+            "root_selector": "rows",
+            "columns": [
+              { "selector": "label", "text": "__text", "type": "string" },
+              { "selector": "id", "text": "__value", "type": "string" }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Connection freshness",
+      "type": "table",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_SENTRY}"
+      },
+      "gridPos": { "x": 0, "y": 0, "w": 9, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "format": "table",
+          "url": "/v1/dashboard/profiles",
+          "url_options": {
+            "method": "GET"
+          },
+          "root_selector": "rows",
+          "columns": [
+            { "selector": "label", "text": "Connection", "type": "string" },
+            { "selector": "id", "text": "Interface", "type": "string" },
+            { "selector": "role", "text": "Role", "type": "string" },
+            { "selector": "state", "text": "State", "type": "string" },
+            { "selector": "last_seen", "text": "Last observation", "type": "timestamp" },
+            { "selector": "interval_s", "text": "Cadence (s)", "type": "number" }
+          ]
+        }
+      ],
+      "description": "A Sentry collector is stale after three configured intervals without an observation.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "—",
+          "custom": {
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "State"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "normal": {
+                        "text": "Normal",
+                        "color": "green"
+                      },
+                      "pass": {
+                        "text": "Pass",
+                        "color": "green"
+                      },
+                      "fail": {
+                        "text": "Fail",
+                        "color": "red"
+                      },
+                      "flag": {
+                        "text": "Flag",
+                        "color": "orange"
+                      },
+                      "stale": {
+                        "text": "Stale",
+                        "color": "orange"
+                      },
+                      "idle": {
+                        "text": "Idle",
+                        "color": "blue"
+                      },
+                      "open": {
+                        "text": "Open",
+                        "color": "red"
+                      },
+                      "closed": {
+                        "text": "Closed",
+                        "color": "green"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "enablePagination": true,
+        "sortBy": []
+      },
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "Connection": 0,
+              "Interface": 1,
+              "Role": 2,
+              "State": 3,
+              "Last observation": 4,
+              "Cadence (s)": 5
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Configured targets and current results",
+      "type": "table",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_SENTRY}"
+      },
+      "gridPos": { "x": 9, "y": 0, "w": 15, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "format": "table",
+          "url": "/v1/dashboard/targets?profile=${profile:percentencode}",
+          "url_options": {
+            "method": "GET"
+          },
+          "root_selector": "rows",
+          "columns": [
+            { "selector": "label", "text": "Target", "type": "string" },
+            { "selector": "role", "text": "Role", "type": "string" },
+            { "selector": "destination", "text": "Destination", "type": "string" },
+            { "selector": "state", "text": "State", "type": "string" },
+            { "selector": "latency_ms", "text": "Latency (ms)", "type": "number" },
+            { "selector": "reason", "text": "Reason", "type": "string" },
+            { "selector": "interval_s", "text": "Interval (s)", "type": "number" },
+            { "selector": "hourly", "text": "Hourly check", "type": "string" },
+            { "selector": "incidents", "text": "Incidents", "type": "string" }
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "—",
+          "custom": {
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "State"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "normal": {
+                        "text": "Normal",
+                        "color": "green"
+                      },
+                      "pass": {
+                        "text": "Pass",
+                        "color": "green"
+                      },
+                      "fail": {
+                        "text": "Fail",
+                        "color": "red"
+                      },
+                      "flag": {
+                        "text": "Flag",
+                        "color": "orange"
+                      },
+                      "stale": {
+                        "text": "Stale",
+                        "color": "orange"
+                      },
+                      "idle": {
+                        "text": "Idle",
+                        "color": "blue"
+                      },
+                      "open": {
+                        "text": "Open",
+                        "color": "red"
+                      },
+                      "closed": {
+                        "text": "Closed",
+                        "color": "green"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "enablePagination": true,
+        "sortBy": []
+      },
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "Target": 0,
+              "Role": 1,
+              "Destination": 2,
+              "State": 3,
+              "Latency (ms)": 4,
+              "Reason": 5,
+              "Interval (s)": 6,
+              "Hourly check": 7,
+              "Incidents": 8
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Observed latency",
+      "type": "timeseries",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_SENTRY}"
+      },
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "format": "table",
+          "url": "/v1/dashboard/metrics?profile=${profile:percentencode}&target=${target:percentencode}&from=${__timeFrom}&to=${__timeTo}",
+          "url_options": {
+            "method": "GET"
+          },
+          "root_selector": "rows",
+          "columns": [
+            { "selector": "time", "text": "Time", "type": "timestamp" },
+            { "selector": "target", "text": "Target", "type": "string" },
+            { "selector": "latency_ms", "text": "Latency", "type": "number" }
+          ]
+        }
+      ],
+      "description": "Mean latency of successful replies per time bucket. Empty buckets indicate missing observations. Narrow the range to drill into shorter intervals.",
+      "transformations": [
+        {
+          "id": "partitionByValues",
+          "options": {
+            "fields": [
+              "Target"
+            ],
+            "keepFields": false
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Check outcomes",
+      "type": "timeseries",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_SENTRY}"
+      },
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "format": "table",
+          "url": "/v1/dashboard/metrics?profile=${profile:percentencode}&target=${target:percentencode}&from=${__timeFrom}&to=${__timeTo}",
+          "url_options": {
+            "method": "GET"
+          },
+          "root_selector": "rows",
+          "columns": [
+            { "selector": "time", "text": "Time", "type": "timestamp" },
+            { "selector": "target", "text": "Target", "type": "string" },
+            { "selector": "passed", "text": "Passed", "type": "number" },
+            { "selector": "failed", "text": "Failed", "type": "number" },
+            { "selector": "skipped", "text": "Skipped", "type": "number" },
+            { "selector": "unavailable", "text": "Unavailable", "type": "number" }
+          ]
+        }
+      ],
+      "description": "Counts of recorded outcomes. Use Target to isolate a host or service.",
+      "transformations": [
+        {
+          "id": "partitionByValues",
+          "options": {
+            "fields": [
+              "Target"
+            ],
+            "keepFields": false
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 2,
+            "fillOpacity": 65,
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Measured throughput",
+      "type": "timeseries",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_SENTRY}"
+      },
+      "gridPos": { "x": 0, "y": 16, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "format": "table",
+          "url": "/v1/dashboard/throughput?profile=${profile:percentencode}&from=${__timeFrom}&to=${__timeTo}&limit=200",
+          "url_options": {
+            "method": "GET"
+          },
+          "root_selector": "rows",
+          "columns": [
+            { "selector": "time", "text": "Time", "type": "timestamp" },
+            { "selector": "download_mbps", "text": "Download", "type": "number" },
+            { "selector": "upload_mbps", "text": "Upload", "type": "number" }
+          ]
+        }
+      ],
+      "description": "Completed speed measurements for the selected interface.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Mbits",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "Incident activity",
+      "type": "timeseries",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_SENTRY}"
+      },
+      "gridPos": { "x": 12, "y": 16, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "format": "table",
+          "url": "/v1/dashboard/incident-trend?profile=${profile:percentencode}&target=${target:percentencode}&from=${__timeFrom}&to=${__timeTo}",
+          "url_options": {
+            "method": "GET"
+          },
+          "root_selector": "rows",
+          "columns": [
+            { "selector": "time", "text": "Time", "type": "timestamp" },
+            { "selector": "opened", "text": "Opened", "type": "number" },
+            { "selector": "recovered", "text": "Recovered", "type": "number" }
+          ]
+        }
+      ],
+      "description": "Recorded incident starts and confirmed recoveries within the selected range.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 2,
+            "fillOpacity": 65,
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "title": "Incidents and evidence",
+      "type": "table",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_SENTRY}"
+      },
+      "gridPos": { "x": 0, "y": 24, "w": 24, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "format": "table",
+          "url": "/v1/dashboard/incidents?profile=${profile:percentencode}&target=${target:percentencode}&from=${__timeFrom}&to=${__timeTo}&limit=100",
+          "url_options": {
+            "method": "GET"
+          },
+          "root_selector": "rows",
+          "columns": [
+            { "selector": "id", "text": "ID", "type": "number" },
+            { "selector": "started", "text": "Started", "type": "timestamp" },
+            { "selector": "ended", "text": "Ended", "type": "timestamp" },
+            { "selector": "target", "text": "Target", "type": "string" },
+            { "selector": "kind", "text": "Incident", "type": "string" },
+            { "selector": "state", "text": "State", "type": "string" },
+            { "selector": "coverage", "text": "Coverage", "type": "string" },
+            { "selector": "details", "text": "Details", "type": "string" }
+          ]
+        }
+      ],
+      "description": "Open the Details cell inspector to read the recorded evidence and timing bounds. Narrow the time range to review older rows.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "—",
+          "custom": {
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "State"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "normal": {
+                        "text": "Normal",
+                        "color": "green"
+                      },
+                      "pass": {
+                        "text": "Pass",
+                        "color": "green"
+                      },
+                      "fail": {
+                        "text": "Fail",
+                        "color": "red"
+                      },
+                      "flag": {
+                        "text": "Flag",
+                        "color": "orange"
+                      },
+                      "stale": {
+                        "text": "Stale",
+                        "color": "orange"
+                      },
+                      "idle": {
+                        "text": "Idle",
+                        "color": "blue"
+                      },
+                      "open": {
+                        "text": "Open",
+                        "color": "red"
+                      },
+                      "closed": {
+                        "text": "Closed",
+                        "color": "green"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Details"
+            },
+            "properties": [
+              {
+                "id": "custom.inspect",
+                "value": true
+              },
+              {
+                "id": "custom.width",
+                "value": 250
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "enablePagination": true,
+        "sortBy": [
+          {
+            "displayName": "Started",
+            "desc": true
+          }
+        ]
+      },
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "ID": 0,
+              "Started": 1,
+              "Ended": 2,
+              "Target": 3,
+              "Incident": 4,
+              "State": 5,
+              "Coverage": 6,
+              "Details": 7
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Daily baseline latency",
+      "type": "timeseries",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_SENTRY}"
+      },
+      "gridPos": { "x": 0, "y": 32, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "format": "table",
+          "url": "/v1/dashboard/baselines?profile=${profile:percentencode}&target=${target:percentencode}&from=${__timeFrom}&to=${__timeTo}",
+          "url_options": {
+            "method": "GET"
+          },
+          "root_selector": "rows",
+          "columns": [
+            { "selector": "time", "text": "Time", "type": "timestamp" },
+            { "selector": "path", "text": "Path", "type": "string" },
+            { "selector": "median_ms", "text": "Median", "type": "number" },
+            { "selector": "p95_ms", "text": "p95", "type": "number" }
+          ]
+        }
+      ],
+      "description": "Usable overnight references grouped by measured route. Degraded windows are visible in Operational events.",
+      "transformations": [
+        {
+          "id": "partitionByValues",
+          "options": {
+            "fields": [
+              "Path"
+            ],
+            "keepFields": false
+          }
+        }
+      ],
+      "timeFrom": "30d",
+      "hideTimeOverride": false,
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "title": "Daily baseline throughput",
+      "type": "timeseries",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_SENTRY}"
+      },
+      "gridPos": { "x": 12, "y": 32, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "format": "table",
+          "url": "/v1/dashboard/baseline-throughput?profile=${profile:percentencode}&from=${__timeFrom}&to=${__timeTo}&limit=200",
+          "url_options": {
+            "method": "GET"
+          },
+          "root_selector": "rows",
+          "columns": [
+            { "selector": "time", "text": "Time", "type": "timestamp" },
+            { "selector": "download_mbps", "text": "Download", "type": "number" },
+            { "selector": "upload_mbps", "text": "Upload", "type": "number" }
+          ]
+        }
+      ],
+      "description": "Completed transfers from the daily snapshots.",
+      "timeFrom": "30d",
+      "hideTimeOverride": false,
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Mbits",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "row",
+      "title": "Operational events",
+      "collapsed": true,
+      "gridPos": { "x": 0, "y": 40, "w": 24, "h": 1 },
+      "panels": [
+        {
+          "id": 11,
+          "title": "Diagnostic runs and collection gaps",
+          "type": "table",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "${DS_SENTRY}"
+          },
+          "gridPos": { "x": 0, "y": 41, "w": 24, "h": 10 },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "yesoreyeram-infinity-datasource",
+                "uid": "${DS_SENTRY}"
+              },
+              "type": "json",
+              "source": "url",
+              "parser": "backend",
+              "format": "table",
+              "url": "/v1/dashboard/events?profile=${profile:percentencode}&from=${__timeFrom}&to=${__timeTo}&limit=100",
+              "url_options": {
+                "method": "GET"
+              },
+              "root_selector": "rows",
+              "columns": [
+                { "selector": "time", "text": "Time", "type": "timestamp" },
+                { "selector": "kind", "text": "Event", "type": "string" },
+                { "selector": "state", "text": "State", "type": "string" },
+                { "selector": "details", "text": "Details", "type": "string" }
+              ]
+            }
+          ],
+          "description": "Expand Details to review observed checks, speed-test outcomes, and missed collection intervals. Narrow the time range to review older rows.",
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "—",
+              "custom": {
+                "filterable": true
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "State"
+                },
+                "properties": [
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "normal": {
+                            "text": "Normal",
+                            "color": "green"
+                          },
+                          "pass": {
+                            "text": "Pass",
+                            "color": "green"
+                          },
+                          "fail": {
+                            "text": "Fail",
+                            "color": "red"
+                          },
+                          "flag": {
+                            "text": "Flag",
+                            "color": "orange"
+                          },
+                          "stale": {
+                            "text": "Stale",
+                            "color": "orange"
+                          },
+                          "idle": {
+                            "text": "Idle",
+                            "color": "blue"
+                          },
+                          "open": {
+                            "text": "Open",
+                            "color": "red"
+                          },
+                          "closed": {
+                            "text": "Closed",
+                            "color": "green"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "type": "color-text"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Details"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 250
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "showHeader": true,
+            "enablePagination": true,
+            "sortBy": [
+              {
+                "displayName": "Time",
+                "desc": true
+              }
+            ]
+          },
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "indexByName": {
+                  "Time": 0,
+                  "Event": 1,
+                  "State": 2,
+                  "Details": 3
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

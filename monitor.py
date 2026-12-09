@@ -19,6 +19,7 @@ import config
 import baselines
 import admin_console
 import admin_connection
+import dashboard_history
 import field_tools
 import insights
 import network_check
@@ -561,8 +562,16 @@ def api_handler(settings, included=(), console=None):
             views = {'/v1/summary': insights.recent_summary, '/v1/baseline-comparison': insights.baseline_comparison,
                      '/v1/neighbors': insights.recent_neighbors}
             segments = route.strip('/').split('/')
+            dashboard = segments[2] if len(segments) == 3 and segments[:2] == ['v1', 'dashboard'] else None
+            if dashboard == 'profiles':
+                roles = console.roles.roles if console and console.roles else {}
+                overview = connection_overview(profiles, time.time())['profiles']
+                self.send_payload(200, dashboard_history.profiles(overview, profiles, roles))
+                return
+            dashboard = dashboard if dashboard in ('targets', *dashboard_history.HISTORY) else None
             report = len(segments) == 4 and segments[:2] == ['v1', 'incidents'] and segments[3] == 'report'
-            if route not in ('/v1/status', '/v1/speed', '/v1/baseline-status') and route not in readers and route not in views and not report:
+            if (route not in ('/v1/status', '/v1/speed', '/v1/baseline-status') and route not in readers
+                    and route not in views and not report and dashboard is None):
                 self.send_payload(404, {'error': 'not_found'})
                 return
             try:
@@ -575,6 +584,9 @@ def api_handler(settings, included=(), console=None):
                 self.send_payload(404, {'error': 'unknown_profile'})
                 return
             profile = profiles[selected[0]]
+            if dashboard is not None:
+                self.dashboard(dashboard, profile, parameters)
+                return
             try:
                 if route in readers or route == '/v1/speed':
                     limits = parameters.get('limit', ['12' if route == '/v1/speed' else '60'])
@@ -615,6 +627,28 @@ def api_handler(settings, included=(), console=None):
             except sqlite3.OperationalError:
                 self.send_payload(503, {'error': 'storage_unavailable'})
                 return
+            self.send_payload(200, payload)
+
+        def dashboard(self, view, profile, parameters):
+            now = time.time()
+            try:
+                query = dashboard_history.HistoryQuery.parse(parameters, now)
+            except (ValueError, OverflowError) as exc:
+                self.send_payload(400, {'error': 'invalid_dashboard_query', 'message': str(exc)})
+                return
+            try:
+                with closing(storage.connect(profile['database'], read_only=True)) as db:
+                    if view == 'targets':
+                        payload = dashboard_history.targets(profile, profile_status(db, now, profile))
+                    elif view == 'metrics':
+                        payload = dashboard_history.metrics(db, query, profile)
+                    else:
+                        payload = dashboard_history.HISTORY[view](db, query)
+            except sqlite3.OperationalError:
+                if profile['database'].exists():
+                    self.send_payload(503, {'error': 'storage_unavailable'})
+                    return
+                payload = dashboard_history.targets(profile, {}) if view == 'targets' else {'rows': []}
             self.send_payload(200, payload)
 
         def do_POST(self):

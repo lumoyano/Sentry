@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS tracking (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_incident ON incidents(kind, target)
     WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS incidents_started ON incidents(started_at);
+CREATE INDEX IF NOT EXISTS incidents_ended ON incidents(ended_at);
 '''
 
 

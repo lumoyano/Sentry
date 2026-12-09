@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
 import admin_console
@@ -318,6 +319,8 @@ class AdminConsoleTest(unittest.TestCase):
                 return response.status, response.headers, response.read()
 
         self.assertEqual(fetch('/v1/connections')[0], 401)
+        self.assertEqual(fetch('/v1/dashboard/profiles')[0], 401)
+        self.assertEqual(fetch('/v1/dashboard/profiles', token=current['token'])[0], 200)
         self.assertEqual(fetch('/v1/connections', token=self.console.token)[0], 401)
         self.assertEqual(fetch('/admin/api/workspace', token=current['token'])[0], 404)
         self.assertEqual(fetch('/v1/connections', token=current['token'], method='POST')[0], 405)
@@ -340,6 +343,61 @@ class AdminConsoleTest(unittest.TestCase):
         self.addCleanup(self.console.dashboard.close)
         self.assertEqual(client.admin('dashboard'), rotated)
         self.assertEqual(fetch('/v1/connections', token=rotated['token'])[0], 200)
+
+    def test_dashboard_ranges_preserve_gaps_and_page_tied_events(self):
+        start = int(time.time() // 30) * 30 - 7200
+        end = start + 180 * 30
+        incident_at = start + 30
+        database = self.console.profiles['eth0']['database']
+        with closing(storage.connect(database)) as db, db:
+            for index in range(181):
+                if index == 10:
+                    continue
+                reading = probes.result('fail', 'timeout') if index == 5 else probes.result('pass', latency_ms=9)
+                db.execute('INSERT INTO samples(observed_at,payload) VALUES(?,?)',
+                           (start + index * 30, json.dumps({'checks': {'test_host': reading}, 'flag': False})))
+            storage.track(db, 'unreachable', 'test_host', incident_at - 35, probes.result('fail', 'timeout'), 1, 1)
+            storage.track(db, 'unreachable', 'test_host', incident_at, probes.result('pass', latency_ms=9), 1, 1)
+            for kind in ('hourly', 'manual'):
+                diagnostic = storage.begin_diagnostic(db, kind, '1', incident_at, False)
+                storage.finish_diagnostic(db, diagnostic, incident_at + 1, {'speed': None}, 2)
+            db.execute('INSERT INTO collection_gaps VALUES(?,?,?)', (incident_at, incident_at + 30, 'missed_samples'))
+
+        scope = {'profile': 'eth0', 'from': start * 1000, 'to': end * 1000, 'target': 'test_host'}
+
+        def read(view, **override):
+            status, payload, _ = self.request('/v1/dashboard/' + view + '?' + urlencode({**scope, **override}))
+            self.assertEqual(status, 200, payload)
+            return payload
+
+        metrics = read('metrics')['rows']
+        self.assertEqual(len(metrics), 180)
+        self.assertEqual((metrics[5]['failed'], metrics[5]['latency_ms']), (1, None))
+        self.assertEqual((metrics[10]['failed'], metrics[10]['latency_ms']), (None, None))
+        self.assertEqual(metrics[-1]['time'], storage.utc(end - 30))
+        first = read('events', limit=2)
+        second = read('events', limit=2, before=first['next_before'])
+        self.assertEqual([event['kind'] for event in first['rows'] + second['rows']], ['missed_samples', 'manual', 'hourly'])
+        self.assertIsNone(second['next_before'])
+        incident = read('incidents')['rows'][0]
+        self.assertEqual((incident['state'], incident['started']), ('closed', storage.utc(incident_at - 35)))
+        trend = read('incident-trend')['rows']
+        self.assertEqual(sum(row['opened'] for row in trend), 0)
+        self.assertEqual(sum(row['recovered'] for row in trend), 1)
+        self.assertEqual(read('targets')['rows'][0]['destination'], '192.0.2.3')
+        self.assertEqual(self.request('/v1/dashboard/metrics?from=0&to=999999999999')[0], 400)
+
+        dashboard = json.loads(Path('dashboards/sentry-network-health.json').read_text(encoding='utf-8'))
+        panels = dashboard['panels'] + [child for panel in dashboard['panels'] for child in panel.get('panels', [])]
+        queries = [query for panel in panels for query in panel.get('targets', [])]
+        queries += [entry['query']['infinityQuery'] for entry in dashboard['templating']['list']]
+        for query in queries:
+            url = (query['url'].replace('${profile:percentencode}', 'eth0').replace('${target:percentencode}', 'test_host')
+                   .replace('${__timeFrom}', str(start * 1000)).replace('${__timeTo}', str(end * 1000)))
+            code, payload, _ = self.request(url)
+            self.assertEqual(code, 200, url)
+            for row in payload[query['root_selector']]:
+                self.assertTrue({column['selector'] for column in query['columns']} <= row.keys(), url)
 
     def test_busy_dashboard_address_keeps_previous_listener_and_config(self):
         client = Client(self.port, self.console.token)
