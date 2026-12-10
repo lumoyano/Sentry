@@ -1,0 +1,82 @@
+# Replace the documentation addresses with your bench targets.
+database = ".state/sentry.sqlite3"
+interface = "eth0"
+connection_name = "Wired demo"
+# Set dns_server to the IPv4 address of the resolver on this connection to use DNS names.
+# dns_server = "192.0.2.1"
+# Keep probes in standby until this interface has an address in the expected subnet.
+# required_ipv4_subnet = "192.0.2.0/24"
+# For approved direct and routed networks, use allowed_ipv4_subnets instead.
+# allowed_ipv4_subnets = ["192.0.2.0/24", "198.51.100.0/24"]
+# endpoints_file = "approved-hosts.toml" # Shared [[endpoints]] entries from a local file.
+# route_anchor = "gateway" # Verify this upstream gateway before testing targets reached through a next hop.
+interval_s = 30
+probe_timeout_s = 1
+failure_confirmations = 2
+recovery_confirmations = 2
+# raw_retention_days = 7 # Optional age-based pruning. Omit or use 0 to keep history.
+hourly_interval_s = 3600
+# Each profile owns its test switches and target selection.
+regular_checks = true
+hourly_checks = true
+baseline_capture = true
+# excluded_targets = ["service_2"] # Disable this target on this interface only.
+# Choose a speed provider below before opting in to a recurring transfer.
+hourly_speed = false
+baseline_hour = 3 # Pi local start time.
+baseline_window_min = 30
+baseline_min_coverage = 0.8
+baseline_speed = false
+
+[[endpoints]]
+name = "gateway"
+role = "gateway"
+ping = "192.0.2.1"
+# Use ping = "@gateway" to follow this interface's current default gateway.
+
+# Monitor a host independently of its application.
+# [[endpoints]]
+# name = "app_host"
+# role = "host"
+# ping = "machine.example"
+# interval_s = 30
+# incident_on_failure = false
+
+# Add an uplink target only when it is reachable across the router's WAN boundary.
+# [[endpoints]]
+# name = "uplink"
+# role = "uplink"
+# url = "http://198.51.100.20:8081/health.txt"
+
+[[endpoints]]
+name = "service_1"
+role = "service"
+url = "http://192.0.2.20:8081/health.txt"
+expected_body = "ok"
+# Keep this entry independent of its host ping. HTTPS and DNS names are supported.
+# interval_s = 60
+# expected_status = 200
+# Optional functional check on the same IPv4 address, once per hour.
+# For a complete example with the Windows simulator see docs/WIRED_HOST.md.
+# hourly_url = "http://192.0.2.20:8081/service-1/check"
+# hourly_expected_status = 200
+# hourly_expected_body = "result=42"
+
+[[endpoints]]
+name = "service_2"
+role = "service"
+url = "http://192.0.2.20:8082/health.txt"
+expected_body = "ok"
+
+# Uncomment [speed] to enable on-demand Cloudflare WAN tests on this interface.
+# Select provider = "custom" and set url to use a bench HTTP peer.
+# [speed]
+# provider = "cloudflare"
+# bytes = 2097152
+# upload_bytes = 1048576 # Cloudflare upload size; a custom upload also needs upload_url.
+# timeout_s = 8
+# min_mbps = 10
+# cooldown_s = 300
+# max_tests_per_day = 30 # Shared rolling 24-hour cap, including hourly and daily tests.
+# confirmations = 2
+# automatic = false # Only run speed tests requested with request-speed.

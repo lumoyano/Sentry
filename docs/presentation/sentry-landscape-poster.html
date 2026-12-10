@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sentry | Network Monitor</title>
+  <style>
+    @page { size: 24in 18in; margin: 0; }
+
+    :root {
+      --paper: #fff;
+      --ink: #141414;
+      --muted: #424242;
+      --line: #b5b5b5;
+    }
+
+    * { box-sizing: border-box; }
+    html { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    body { margin: 0; background: #e0e0e0; color: var(--ink); font-family: "Segoe UI", Arial, sans-serif; }
+    h1, h2, p, figure { margin: 0; }
+    main { width: 24in; height: 18in; margin: auto; padding: 84px 106px; background: var(--paper); }
+
+    .masthead { display: flex; justify-content: space-between; align-items: flex-end; gap: 75px; padding-bottom: 72px; border-bottom: 4px solid var(--ink); }
+    .masthead h1 { margin-left: -10px; font-size: 242px; line-height: .86; font-weight: 800; letter-spacing: -.025em; }
+    .descriptor { padding-bottom: 8px; text-align: right; }
+    .descriptor .subtitle { font-size: 77px; line-height: 1.04; font-weight: 730; letter-spacing: -.035em; }
+    .descriptor .tagline { margin-top: 13px; color: var(--muted); font-size: 35px; line-height: 1.15; }
+
+    .lineup {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      grid-auto-rows: 300px;
+      place-items: center;
+      gap: 19px 40px;
+      margin-top: 35px;
+      border-bottom: 3px solid var(--line);
+      padding: 0 95px 29px;
+    }
+    .device {
+      width: var(--width);
+      height: var(--height);
+      background: url("sentry-flat-hardware-lineup.jpg") no-repeat;
+      background-position: calc(-1 * var(--x)) calc(-1 * var(--y));
+      background-size: 1774px 887px;
+      mix-blend-mode: multiply;
+    }
+    .mode-kicker { font: 700 28px/1.2 Consolas, "Courier New", monospace; text-transform: uppercase; letter-spacing: .075em; }
+
+    .modes { display: grid; grid-template-columns: 1fr 1fr; gap: 46px; margin-top: 43px; }
+    .mode { padding: 46px 44px 65px; border: 2px solid var(--line); border-top: 8px solid var(--ink); }
+    .mode h2 { margin-top: 13px; font-size: 67px; line-height: 1.04; letter-spacing: -.043em; font-weight: 760; }
+    .mode .description { margin-top: 21px; font-size: 42px; line-height: 1.26; }
+    .mode .detail { margin-top: 18px; color: var(--muted); font-size: 32px; line-height: 1.28; }
+
+    @media screen and (max-width: 2303px) {
+      main { zoom: calc(100vw / 2304px); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <h1>Sentry</h1>
+      <div class="descriptor">
+        <p class="subtitle">Network Monitor</p>
+        <p class="tagline">Troubleshoot on hardware you already have.</p>
+      </div>
+    </header>
+
+    <div class="lineup" role="img" aria-label="Six examples of Linux hosts. Top row: laptop, single-board computer, and mini PC. Bottom row: desktop, thin client, and rack server.">
+      <span class="device" style="--x: 20px; --y: 340px; --width: 318px; --height: 259px"></span>
+      <span class="device" style="--x: 342px; --y: 372px; --width: 257px; --height: 210px"></span>
+      <span class="device" style="--x: 615px; --y: 439px; --width: 284px; --height: 141px"></span>
+      <span class="device" style="--x: 925px; --y: 292px; --width: 186px; --height: 308px"></span>
+      <span class="device" style="--x: 1159px; --y: 320px; --width: 160px; --height: 280px"></span>
+      <span class="device" style="--x: 1343px; --y: 422px; --width: 417px; --height: 118px"></span>
+    </div>
+
+    <div class="modes">
+      <section class="mode" aria-labelledby="monitor-heading">
+        <p class="mode-kicker">Continuous monitoring</p>
+        <h2 id="monitor-heading">Sentry mode</h2>
+        <p class="description">Set it up once and leave it running on Wi-Fi or Ethernet. Chart reachability and latency with a live dashboard feed.</p>
+        <p class="detail">Manage targets and schedules in the desktop admin console.</p>
+      </section>
+      <section class="mode" aria-labelledby="quick-heading">
+        <p class="mode-kicker">On-demand diagnostics</p>
+        <h2 id="quick-heading">On-the-go checks</h2>
+        <p class="description">Plug into Ethernet or join Wi-Fi. See whether the link is up, the gateway responds, and a service is reachable.</p>
+        <p class="detail">Run a check without setting up a collector.</p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

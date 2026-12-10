@@ -1,0 +1,14 @@
+[Unit]
+Description=Sentry collector for %i
+
+[Service]
+Type=simple
+WorkingDirectory=%h/sentry-wifi/current
+ExecStart=/usr/bin/python3 -u monitor.py --config %h/sentry-wifi/%i.toml collect
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=60s
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sentry | Network Outage Monitor</title>
+  <style>
+    @page { size: 18in 24in; margin: 0; }
+
+    :root {
+      --ink: #12252d;
+      --paper: #f7f5eb;
+      --muted: #42565a;
+      --rule: #becac2;
+      --orange: #a03c25;
+      --pale: #e6ece2;
+      --dark: #13292f;
+    }
+
+    * { box-sizing: border-box; }
+    html { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    body { margin: 0; background: #d8ded7; color: var(--ink); font-family: "Segoe UI", Arial, sans-serif; }
+    h1, h2, h3, p, figure { margin: 0; }
+
+    .poster {
+      width: 18in;
+      height: 24in;
+      margin: auto;
+      padding: 94px 106px 90px;
+      background: var(--paper);
+    }
+
+    .photo-caption, .section-label {
+      font: 700 25px/1.2 Consolas, "Courier New", monospace;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+
+    h1 { margin: 35px 0 0 -8px; font-size: 230px; line-height: .92; font-weight: 800; letter-spacing: -.03em; }
+    .subtitle { margin-top: 43px; font-size: 75px; line-height: 1.04; font-weight: 650; letter-spacing: -.035em; }
+    .lede { margin-top: 24px; color: var(--muted); font-size: 36px; line-height: 1.24; }
+
+    .hero { margin-top: 63px; background: var(--dark); }
+    .hero img { display: block; width: 100%; height: 799px; object-fit: cover; object-position: center; }
+    .photo-caption { padding: 19px 32px; color: #f4f6e8; font-size: 22px; }
+
+    .workflow { margin-top: 63px; }
+    .section-label { color: var(--orange); }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 32px;
+      margin-top: 19px;
+      padding: 0;
+      list-style: none;
+    }
+
+    .step { position: relative; padding-top: 24px; border-top: 3px solid var(--rule); }
+    .step::before {
+      position: absolute;
+      top: -8px;
+      left: 0;
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: var(--orange);
+      content: "";
+    }
+    .step h3, .scenario h3 { font-size: 40px; line-height: 1.08; font-weight: 700; letter-spacing: -.035em; }
+    .step p, .scenario p { margin-top: 9px; color: var(--muted); font-size: 29px; line-height: 1.27; }
+
+    .demo { margin-top: 60px; padding: 32px 39px 40px; background: var(--pale); border-left: 8px solid var(--orange); }
+    .demo h2 { margin-top: 9px; font-size: 57px; line-height: 1.08; font-weight: 750; letter-spacing: -.047em; }
+    .scenarios { display: grid; grid-template-columns: 1fr 1fr; gap: 38px; margin-top: 24px; }
+    .scenario { padding-top: 17px; border-top: 2px solid #a9b9af; }
+
+    @media screen and (max-width: 1727px) {
+      .poster { zoom: calc(100vw / 1728px); }
+    }
+  </style>
+</head>
+<body>
+  <main class="poster">
+    <header>
+      <h1>Sentry</h1>
+      <p class="subtitle">Network Outage Monitor</p>
+      <p class="lede">Track outages and record what happened using hardware you already have.</p>
+    </header>
+
+    <figure class="hero">
+      <img src="sentry-hardware-hero.jpg" alt="A used office PC and a small single-board computer beside an orange Ethernet cable">
+      <figcaption class="photo-caption">Open-source tools · Python 3.11+ · Debian Linux · Repurposed PCs or single-board computers</figcaption>
+    </figure>
+
+    <section class="workflow" aria-labelledby="workflow-heading">
+      <h2 class="section-label" id="workflow-heading">How it works</h2>
+      <ol class="steps">
+        <li class="step">
+          <h3>Check the path</h3>
+          <p>Every five seconds by default, test the link, gateway, and configured endpoints.</p>
+        </li>
+        <li class="step">
+          <h3>Confirm the outage</h3>
+          <p>Log reachability and latency. Consecutive failures confirm an outage.</p>
+        </li>
+        <li class="step">
+          <h3>Report on recovery</h3>
+          <p>Automatically write a report with timestamps and the checks behind the incident.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="demo" aria-labelledby="demo-heading">
+      <p class="section-label">Live demo</p>
+      <h2 id="demo-heading">Cable unplugged or service down?</h2>
+      <div class="scenarios">
+        <section class="scenario">
+          <h3>Unplug the Ethernet cable</h3>
+          <p>The link drops. Sentry records the link failure and skips checks that depend on it.</p>
+        </section>
+        <section class="scenario">
+          <h3>Stop the HTTP service</h3>
+          <p>The link stays up and the gateway responds. Sentry records the failed service check.</p>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

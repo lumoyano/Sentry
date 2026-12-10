@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sentry | Network Outage Monitor — Field Guide</title>
+  <style>
+    @page { size: 18in 24in; margin: 0; }
+
+    :root {
+      --paper: #f8f6ed;
+      --ink: #162629;
+      --muted: #435552;
+      --blue: #173a9c;
+      --light-blue: #d2dfff;
+    }
+
+    * { box-sizing: border-box; }
+    html { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    body { margin: 0; background: #dfded6; color: var(--ink); font-family: "Segoe UI", Arial, sans-serif; }
+    h1, h2, h3, p, figure { margin: 0; }
+    main { width: 18in; height: 24in; margin: auto; padding: 91px 105px; background: var(--paper); }
+    .masthead { display: flex; justify-content: space-between; align-items: end; padding-bottom: 61px; border-bottom: 4px solid var(--ink); }
+    .masthead h1 { margin-left: -8px; color: var(--blue); font-size: 210px; line-height: .90; font-weight: 800; letter-spacing: -.055em; }
+    .masthead p { padding-bottom: 4px; font-size: 48px; line-height: 1.06; letter-spacing: -.025em; font-weight: 700; text-align: right; }
+
+    .feature { display: grid; grid-template-columns: 42% 58%; align-items: center; margin-top: 43px; min-height: 1260px; }
+    .label, figcaption { font: 700 25px/1.2 Consolas, "Courier New", monospace; letter-spacing: .095em; text-transform: uppercase; }
+    .feature h2 { font-family: Georgia, "Times New Roman", serif; font-size: 108px; line-height: .98; font-weight: 400; letter-spacing: -.043em; }
+    .feature h2 span { color: var(--blue); }
+    .feature .intro { max-width: 560px; margin-top: 35px; font-size: 41px; line-height: 1.28; }
+    .platform { max-width: 560px; margin-top: 37px; color: var(--blue); line-height: 1.45; }
+    .frequency { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 25px; max-width: 560px; margin-top: 24px; padding: 24px 0; border-block: 2px solid #a9b5b1; }
+    .frequency strong { color: var(--blue); font-size: 61px; line-height: 1; letter-spacing: -.045em; white-space: nowrap; }
+    .frequency span { color: var(--muted); font-size: 29px; line-height: 1.2; }
+    .hardware img { display: block; width: 760px; height: auto; margin-left: auto; mix-blend-mode: multiply; }
+    figcaption { color: var(--muted); margin-top: 13px; text-align: right; }
+
+    .demo { margin-top: 22px; background: var(--blue); color: #fff; padding: 43px 48px 52px; }
+    .demo .label { color: var(--light-blue); }
+    .scenarios { display: grid; grid-template-columns: 1fr 1fr; gap: 49px; margin-top: 21px; }
+    .scenarios section { border-top: 2px solid #8ba6ec; padding-top: 24px; }
+    .scenarios h3 { font-size: 51px; line-height: 1.1; letter-spacing: -.03em; }
+    .scenarios p { margin-top: 12px; font-size: 33px; line-height: 1.28; }
+    .report { margin-top: 25px; color: var(--light-blue); font-size: 30px; line-height: 1.25; }
+
+    @media screen and (max-width: 1727px) {
+      main { zoom: calc(100vw / 1728px); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <h1>Sentry</h1>
+      <p>Network Outage<br>Monitor</p>
+    </header>
+
+    <section class="feature" aria-labelledby="hook">
+      <div>
+        <h2 id="hook">Find the break<br> <span>in the path.</span></h2>
+        <p class="intro">Give a spare computer a new job. Sentry checks the Ethernet link, gateway, and configured services.</p>
+        <p class="label platform">Built with open-source tools<br>Python 3.11+ · Debian Linux</p>
+        <p class="frequency"><strong>5 sec</strong><span>Default interval between checks</span></p>
+      </div>
+      <figure class="hardware">
+        <img src="sentry-hardware-illustration.jpg" alt="Ink illustration of a used office PC and a single-board computer with a looping blue Ethernet cable">
+        <figcaption>Repurposed PC and single-board computer</figcaption>
+      </figure>
+    </section>
+
+    <section class="demo" aria-labelledby="demo">
+      <h2 class="label" id="demo">Two ways to test it</h2>
+      <div class="scenarios">
+        <section>
+          <h3>Pull the cable</h3>
+          <p>Sentry records the link loss and skips the checks that depend on it.</p>
+        </section>
+        <section>
+          <h3>Stop the service</h3>
+          <p>Sentry records the failed HTTP check while the link and gateway stay up.</p>
+        </section>
+      </div>
+      <p class="report">When service returns, Sentry saves the incident timeline and supporting checks.</p>
+    </section>
+  </main>
+</body>
+</html>

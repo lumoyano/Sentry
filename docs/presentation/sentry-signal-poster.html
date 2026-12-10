@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sentry | Network Outage Monitor — Signal</title>
+  <style>
+    @page { size: 18in 24in; margin: 0; }
+
+    :root {
+      --page: #101c29;
+      --panel: #172637;
+      --cream: #faf7ec;
+      --muted: #bfcbd8;
+      --lime: #d3f989;
+      --peach: #ffb29b;
+      --rule: #3d5266;
+    }
+
+    * { box-sizing: border-box; }
+    html { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    body { margin: 0; background: #263442; color: var(--cream); font-family: "Segoe UI", Arial, sans-serif; }
+    h1, h2, h3, p { margin: 0; }
+    main { width: 18in; height: 24in; margin: auto; padding: 110px 108px; background: var(--page); }
+    .brand { display: flex; align-items: baseline; justify-content: space-between; gap: 40px; padding-bottom: 33px; border-bottom: 3px solid var(--rule); }
+    .brand h1 { color: var(--lime); font-size: 90px; line-height: 1; font-weight: 780; letter-spacing: -.04em; }
+    .brand p, .label, .status { font-family: Consolas, "Courier New", monospace; }
+    .brand p { color: var(--muted); font-size: 30px; }
+
+    .intro { margin-top: 105px; }
+    .intro h2 { font-size: 174px; line-height: .99; letter-spacing: -.038em; font-weight: 760; }
+    .intro h2 span { color: var(--lime); }
+    .intro p { margin-top: 54px; max-width: 1280px; color: var(--muted); font-size: 46px; line-height: 1.24; }
+
+    .results { margin-top: 123px; }
+    table { width: 100%; table-layout: fixed; border-collapse: collapse; background: var(--panel); }
+    caption { padding-bottom: 23px; color: var(--lime); text-align: left; }
+    .label { font-size: 25px; line-height: 1.2; font-weight: 700; letter-spacing: .11em; text-transform: uppercase; }
+    th, td { padding: 51px 29px; text-align: left; border: 2px solid var(--rule); }
+    thead th { color: var(--muted); font-size: 29px; line-height: 1.1; font-weight: 650; }
+    thead th:first-child { width: 37%; }
+    tbody th, tbody td { padding-top: 95px; padding-bottom: 95px; }
+    tbody th { font-size: 45px; line-height: 1.12; letter-spacing: -.03em; }
+    .status { display: flex; align-items: center; gap: 15px; font-size: 30px; white-space: nowrap; }
+    .status::before { width: 19px; height: 19px; border-radius: 50%; background: currentColor; content: ""; }
+    .ok { color: var(--lime); }
+    .fail { color: var(--peach); }
+    .skip { color: var(--muted); }
+    .skip::before { background: transparent; border: 3px solid currentColor; }
+
+    .workflow { margin-top: 109px; padding-top: 58px; border-top: 3px solid var(--rule); }
+    .workflow h2 { color: var(--lime); }
+    .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 43px; margin-top: 37px; }
+    .steps h3 { font-size: 51px; line-height: 1.12; letter-spacing: -.025em; }
+    .steps p { margin-top: 15px; color: var(--muted); font-size: 35px; line-height: 1.29; }
+
+    @media screen and (max-width: 1727px) {
+      main { zoom: calc(100vw / 1728px); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="brand">
+      <h1>Sentry</h1>
+      <p>Network Outage Monitor</p>
+    </header>
+
+    <section class="intro" aria-labelledby="hook">
+      <h2 id="hook">Where did the<br> <span>connection fail?</span></h2>
+      <p>A Raspberry Pi 5 checks the path from the Ethernet link to the application, so you can see which checks failed together.</p>
+    </section>
+
+    <section class="results" aria-label="Bench demo">
+      <table>
+        <caption class="label">Expected checks in the bench demo</caption>
+        <thead>
+          <tr>
+            <th scope="col">Demo scenario</th>
+            <th scope="col">Ethernet</th>
+            <th scope="col">Gateway</th>
+            <th scope="col">HTTP service</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Cable unplugged</th>
+            <td><span class="status fail">Down</span></td>
+            <td><span class="status skip">Skipped</span></td>
+            <td><span class="status skip">Skipped</span></td>
+          </tr>
+          <tr>
+            <th scope="row">HTTP service stopped</th>
+            <td><span class="status ok">Up</span></td>
+            <td><span class="status ok">Responds</span></td>
+            <td><span class="status fail">Fails</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="workflow" aria-labelledby="workflow">
+      <h2 class="label" id="workflow">How Sentry records an incident</h2>
+      <div class="steps">
+        <div>
+          <h3>Measure</h3>
+          <p>Record reachability and latency every five seconds by default.</p>
+        </div>
+        <div>
+          <h3>Confirm</h3>
+          <p>Use consecutive failures to confirm an outage.</p>
+        </div>
+        <div>
+          <h3>Report</h3>
+          <p>Once the incident clears, save its timestamps and supporting checks.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

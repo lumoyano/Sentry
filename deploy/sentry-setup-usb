@@ -1,0 +1,29 @@
+#!/bin/sh
+# Root-owned boot probe. Read only the marker on the dedicated FAT USB volume.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+MTOOLSRC=/dev/null
+export MTOOLSRC
+result=normal
+attempt=0
+while [ "$attempt" -lt 6 ]; do
+    device=$(readlink -e /dev/disk/by-label/SENTRYSETUP || :)
+    if [ -n "$device" ] && [ -b "$device" ]; then
+        properties=$(udevadm info --query=property --name="$device" || :)
+        sys_path=$(udevadm info --query=path --name="$device" || :)
+        case "$sys_path" in
+            */usb[0-9]*/*)
+                if printf '%s\n' "$properties" | grep -qx 'ID_FS_TYPE=vfat' &&
+                   timeout 3 mtype -i "$device" ::SENTRY-SETUP.TXT >/dev/null 2>&1; then
+                    result=setup
+                fi
+                ;;
+        esac
+        break
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+done
+printf '%s\n' "$result" > /run/sentry-setup/boot-scan.new
+mv -f /run/sentry-setup/boot-scan.new /run/sentry-setup/boot-scan
