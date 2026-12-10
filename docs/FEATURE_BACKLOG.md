@@ -20,5 +20,5 @@ Sentry monitors configured targets. Its field tools run on demand against a chos
 | F14 | Discard network-wide scope | Keep targeted DNS checks. Drop network-wide ingestion and anomaly detection. |
 | F15 | Hold | Keep the existing Windows bench simulator. Hold a dedicated serial workflow. Drop temporary DHCP and bridge management from this release. |
 | F16 | Discard site features | Keep settings interface-based and geography- and organization-agnostic. Existing local retention and exports cover device operation. |
-| F17 | Implemented | Show a path-specific advisory value from a sufficiently sampled healthy baseline. Operators still own active thresholds. |
+| F17 | Implemented  | Show a path-specific advisory value from a sufficiently sampled healthy baseline. Operators still own active thresholds. |
 | F18 | Discard from software scope | Keep PoE load, cable fault distance, certification, and RF spectrum measurements with dedicated instruments. |
